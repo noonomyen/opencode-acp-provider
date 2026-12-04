@@ -1,0 +1,44 @@
+{
+  "name": "opencode-acp-provider",
+  "version": "0.1.0",
+  "description": "Generic OpenCode v2 provider plugin for Agent Client Protocol (ACP) agents",
+  "type": "module",
+  "license": "MIT",
+  "main": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "bun": "./src/index.ts",
+      "import": "./dist/index.js",
+      "default": "./src/index.ts"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "lint": "biome check --error-on-warnings . && bun run scripts/lint.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test test/",
+    "build": "bun build src/index.ts --outdir dist --target bun --format esm --external @opencode/plugin --external effect --external @ai-sdk/provider --external @agentclientprotocol/sdk && tsc -p tsconfig.build.json --emitDeclarationOnly",
+    "check": "bun run lint && bun run typecheck && bun test && bun run build",
+    "test:docker": "bun run build && bun run scripts/test-docker.ts"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^2.12.1",
+    "@ai-sdk/provider": "^3.0.19"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": "^2.4.4",
+    "effect": "^4.1.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.10",
+    "@opencode/plugin": "^2.4.4",
+    "@types/bun": "^1.4.3",
+    "effect": "^4.1.0",
+    "typescript": "^5.8.0"
+  }
+}
