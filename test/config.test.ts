@@ -140,6 +140,8 @@ describe("parsePluginConfig", () => {
     expect(isProviderId("acp:agent-one")).toBe(true)
     expect(isProviderId("")).toBe(false)
     expect(isProviderId("acp provider")).toBe(false)
+    expect(isProviderId("acp/agent")).toBe(false)
+    expect(isProviderId("acp#variant")).toBe(false)
   })
 
   test("avoids double ACP prefix when name already starts with ACP: and falls back to serverId when blank", () => {

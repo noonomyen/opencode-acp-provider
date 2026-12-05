@@ -58,12 +58,12 @@ export function parseServerId(value: string): ServerId {
 }
 
 export function isProviderId(value: string): value is ProviderId {
-  return value.length > 0 && !/\s/.test(value) && value.trim() === value
+  return value.length > 0 && !/\s/.test(value) && value.trim() === value && !value.includes("/") && !value.includes("#")
 }
 
 export function parseProviderId(value: string): ProviderId {
   if (!isProviderId(value)) {
-    throw new Error(`Invalid ACP provider id "${value}": must be non-empty without whitespace`)
+    throw new Error(`Invalid ACP provider id "${value}": must be non-empty without whitespace, "/", or "#"`)
   }
   return value
 }
