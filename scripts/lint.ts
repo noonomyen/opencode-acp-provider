@@ -166,12 +166,16 @@ function checkTsFile(filePath: string, findings: Finding[]): void {
     const trimmed = raw.trim()
     const scanned = stripLiteralsForCommentCheck(raw, scanState)
     const wasInBlock = scanState.inBlockComment
+    const wasInTemplate = scanState.inTemplate
     scanState = { inBlockComment: scanned.inBlockComment, inTemplate: scanned.inTemplate }
 
+    const isWorkaroundComment = trimmed.startsWith("// WORKAROUND:") && !wasInBlock && !wasInTemplate
+
     if (
-      /(^|\s)\/\//.test(scanned.codeOnly) ||
-      /\/\*/.test(scanned.codeOnly) ||
-      (wasInBlock && scanned.startsWithLeadingStar)
+      !isWorkaroundComment &&
+      (/(^|\s)\/\//.test(scanned.codeOnly) ||
+        /\/\*/.test(scanned.codeOnly) ||
+        (wasInBlock && scanned.startsWithLeadingStar))
     ) {
       findings.push({ file: rel, line: i + 1, rule: "no-comments", text: trimmed })
     }

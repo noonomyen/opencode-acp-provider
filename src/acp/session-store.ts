@@ -25,6 +25,35 @@ export type AcpContentBlock =
 
 export type AuthStatusUpdate = { readonly status: "needs_auth"; readonly message: string } | undefined
 
+export type InboxSteerEvent =
+  | {
+      readonly type: "session.inbox.enqueued"
+      readonly sessionID: string
+      readonly inboxID: string
+      readonly itemType?: string
+      readonly delivery?: string
+    }
+  | {
+      readonly type: "session.inbox.delivery.changed"
+      readonly sessionID: string
+      readonly inboxID: string
+      readonly delivery?: string
+    }
+  | {
+      readonly type: "session.inbox.cancelled"
+      readonly sessionID: string
+      readonly inboxID: string
+    }
+
+type ActiveTurnControl = {
+  phase: "preparing" | "prompting"
+  acceptedUpdate: boolean
+  steered: boolean
+  readonly deferredSteers: Set<string>
+  readonly permissionAbort: AbortController
+  acpSessionId?: string
+}
+
 export type SessionContextInfo = {
   readonly sessionId: string
   readonly agent: string
@@ -756,6 +785,14 @@ function isMethodNotFoundError(error: unknown): boolean {
   return code === -32601 || message.includes("method not found")
 }
 
+function isRequestCancelledError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false
+  const code = "code" in error && typeof error.code === "number" ? error.code : undefined
+  if (code === -32800) return true
+  const message = "message" in error && typeof error.message === "string" ? error.message.toLowerCase() : ""
+  return code === -32000 && message.includes("cancel")
+}
+
 async function enrichProcessCrashError(error: unknown, conn: AcpProcessConnection): Promise<Error> {
   const baseError = error instanceof Error ? error : new Error(String(error))
   if (conn.isAlive() && !baseError.message.toLowerCase().includes("connection closed")) {
@@ -855,6 +892,12 @@ export class AcpSessionStore {
   private readonly pendingObservedSizes = new Map<string, number>()
   private readonly pendingOpenedConfigs = new Map<string, readonly DecodedConfigOption[]>()
   private readonly sessionQueues = new Map<string, Promise<void>>()
+  private readonly activeTurnControls = new Map<string, ActiveTurnControl>()
+  private readonly ephemeralAcpSessions = new Set<string>()
+  private readonly ephemeralAbortSignals = new Map<string, AbortSignal>()
+  private readonly servingMessageIds = new Map<string, Set<string>>()
+  private readonly servingMessageEpochs = new Map<string, number>()
+  private readonly inboxItemTypes = new Map<string, Map<string, string>>()
   private readonly idleTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private connectionIdleTimer: ReturnType<typeof setTimeout> | undefined
   private readonly storeAbort = new AbortController()
@@ -981,6 +1024,7 @@ export class AcpSessionStore {
         this.suspendedSessionStates.set(opencodeSessionId, state)
       }
       this.primarySessions.delete(opencodeSessionId)
+      this.servingMessageIds.delete(opencodeSessionId)
       this.deps.onSessionSuspended?.(opencodeSessionId)
       await this.enqueueLifecycle(async () => {
         if (!this.hasActivePrimarySessions() && this.activeEphemeralTurns === 0) {
@@ -990,7 +1034,128 @@ export class AcpSessionStore {
     })
   }
 
+  isClosed(): boolean {
+    return this.closed
+  }
+
+  recordServingMessageIds(opencodeSessionId: string, messageIds: readonly string[]): void {
+    if (this.closed) return
+    const nextEpoch = (this.servingMessageEpochs.get(opencodeSessionId) ?? 0) + 1
+    this.servingMessageEpochs.set(opencodeSessionId, nextEpoch)
+    const activeTurn = this.activeTurnControls.get(opencodeSessionId)
+    if (activeTurn) {
+      const existing = this.servingMessageIds.get(opencodeSessionId) ?? new Set<string>()
+      for (const id of messageIds) {
+        existing.add(id)
+      }
+      this.servingMessageIds.set(opencodeSessionId, existing)
+      return
+    }
+    this.servingMessageIds.set(opencodeSessionId, new Set(messageIds))
+  }
+
+  private recordInboxItemType(sessionID: string, inboxID: string, itemType: string): void {
+    let map = this.inboxItemTypes.get(sessionID)
+    if (!map) {
+      map = new Map()
+      this.inboxItemTypes.set(sessionID, map)
+    }
+    map.set(inboxID, itemType)
+    if (map.size > 256) {
+      const oldest = map.keys().next().value
+      if (oldest !== undefined) map.delete(oldest)
+    }
+  }
+
+  private markTurnAcceptedAndFlushSteer(opencodeSessionId: string | undefined): void {
+    if (!opencodeSessionId) return
+    const control = this.activeTurnControls.get(opencodeSessionId)
+    if (control?.phase !== "prompting") return
+    control.acceptedUpdate = true
+    if (control.deferredSteers.size > 0 && !control.steered) {
+      this.dispatchSteerCancel(control)
+    }
+  }
+
+  handleInboxEvent(event: InboxSteerEvent): void {
+    if (this.closed) return
+    if (event.type === "session.inbox.cancelled") {
+      this.activeTurnControls.get(event.sessionID)?.deferredSteers.delete(event.inboxID)
+      this.inboxItemTypes.get(event.sessionID)?.delete(event.inboxID)
+      return
+    }
+    if (event.type === "session.inbox.enqueued" && event.itemType !== undefined) {
+      this.recordInboxItemType(event.sessionID, event.inboxID, event.itemType)
+    }
+    const knownType =
+      event.type === "session.inbox.enqueued"
+        ? event.itemType
+        : this.inboxItemTypes.get(event.sessionID)?.get(event.inboxID)
+    const isUserSteer =
+      event.type === "session.inbox.enqueued"
+        ? event.itemType === "user" && event.delivery === "steer"
+        : event.delivery === "steer" && (knownType === undefined || knownType === "user")
+    if (!isUserSteer) return
+    if (this.servingMessageIds.get(event.sessionID)?.has(event.inboxID)) return
+
+    const control = this.activeTurnControls.get(event.sessionID)
+    if (!control || control.steered) return
+
+    if (control.phase === "prompting" && control.acceptedUpdate) {
+      this.dispatchSteerCancel(control)
+      return
+    }
+    control.deferredSteers.add(event.inboxID)
+  }
+
+  private dispatchSteerCancel(control: ActiveTurnControl): void {
+    if (control.steered || control.phase !== "prompting" || !control.acceptedUpdate || !control.acpSessionId) {
+      return
+    }
+    control.steered = true
+    control.deferredSteers.clear()
+    control.permissionAbort.abort()
+  }
+
+  private preparePermissionContext(
+    acpSessionId: string,
+    requestSignal?: AbortSignal,
+  ): { readonly ctxInfo: SessionContextInfo | undefined; readonly combinedSignal: AbortSignal } {
+    const rootId = this.resolveRootSessionId(acpSessionId)
+    const rawCtx = this.acpContexts.get(acpSessionId) ?? this.acpContexts.get(rootId)
+    const ctxInfo: SessionContextInfo | undefined = rawCtx
+      ? { sessionId: rawCtx.sessionId, agent: rawCtx.agent, cwd: rawCtx.cwd }
+      : undefined
+    const isEphemeral = this.ephemeralAcpSessions.has(rootId)
+    if (!isEphemeral) {
+      this.markTurnAcceptedAndFlushSteer(ctxInfo?.sessionId)
+    }
+    return {
+      ctxInfo,
+      combinedSignal: this.combinePermissionSignal(isEphemeral ? undefined : ctxInfo?.sessionId, rootId, requestSignal),
+    }
+  }
+
+  private combinePermissionSignal(
+    opencodeSessionId: string | undefined,
+    acpSessionId: string | undefined,
+    requestSignal?: AbortSignal,
+  ): AbortSignal {
+    const turnSignal = opencodeSessionId
+      ? this.activeTurnControls.get(opencodeSessionId)?.permissionAbort.signal
+      : undefined
+    const ephemeralSignal = acpSessionId ? this.ephemeralAbortSignals.get(acpSessionId) : undefined
+    const signals: AbortSignal[] = [this.storeAbort.signal]
+    if (turnSignal) signals.push(turnSignal)
+    if (ephemeralSignal) signals.push(ephemeralSignal)
+    if (requestSignal) signals.push(requestSignal)
+    return signals.length === 1 ? this.storeAbort.signal : AbortSignal.any(signals)
+  }
+
   async cancelActiveTurn(opencodeSessionId: string): Promise<void> {
+    const control = this.activeTurnControls.get(opencodeSessionId)
+    control?.permissionAbort.abort()
+    if (control?.phase === "prompting") return
     const state = this.primarySessions.get(opencodeSessionId)
     if (state?.kind !== "prompting") return
     const conn = this.connection
@@ -1000,6 +1165,10 @@ export class AcpSessionStore {
 
   async retire(opencodeSessionId: string): Promise<void> {
     this.clearIdleTimer(opencodeSessionId)
+    this.activeTurnControls.get(opencodeSessionId)?.permissionAbort.abort()
+    this.servingMessageIds.delete(opencodeSessionId)
+    this.servingMessageEpochs.delete(opencodeSessionId)
+    this.inboxItemTypes.delete(opencodeSessionId)
     const active = this.primarySessions.get(opencodeSessionId)
     if (active?.kind === "prompting" && this.connection?.isAlive()) {
       await this.connection.context.notify("session/cancel", { sessionId: active.acpSessionId }).catch(() => {})
@@ -1036,6 +1205,16 @@ export class AcpSessionStore {
       clearTimeout(timer)
     }
     this.idleTimers.clear()
+    for (const control of this.activeTurnControls.values()) {
+      control.deferredSteers.clear()
+      control.permissionAbort.abort()
+    }
+    this.activeTurnControls.clear()
+    this.ephemeralAcpSessions.clear()
+    this.ephemeralAbortSignals.clear()
+    this.servingMessageIds.clear()
+    this.servingMessageEpochs.clear()
+    this.inboxItemTypes.clear()
 
     const retiredIds: string[] = []
     for (const [sessionId, state] of this.primarySessions.entries()) {
@@ -1204,22 +1383,14 @@ export class AcpSessionStore {
       },
       onPermissionRequest: async (request, signal) => {
         if (!this.deps.onPermissionRequest) return "reject"
-        const rootId = this.resolveRootSessionId(request.sessionId)
-        const rawCtx = this.acpContexts.get(request.sessionId) ?? this.acpContexts.get(rootId)
-        const ctxInfo: SessionContextInfo | undefined = rawCtx
-          ? { sessionId: rawCtx.sessionId, agent: rawCtx.agent, cwd: rawCtx.cwd }
-          : undefined
-        return this.deps.onPermissionRequest(request, ctxInfo, signal)
+        const { ctxInfo, combinedSignal } = this.preparePermissionContext(request.sessionId, signal)
+        return this.deps.onPermissionRequest(request, ctxInfo, combinedSignal)
       },
       ...(this.deps.onAuthorizeOperation
         ? {
             onAuthorizeOperation: async (request) => {
-              const rootId = this.resolveRootSessionId(request.sessionId)
-              const rawCtx = this.acpContexts.get(request.sessionId) ?? this.acpContexts.get(rootId)
-              const ctxInfo: SessionContextInfo | undefined = rawCtx
-                ? { sessionId: rawCtx.sessionId, agent: rawCtx.agent, cwd: rawCtx.cwd }
-                : undefined
-              await this.deps.onAuthorizeOperation?.(request, ctxInfo)
+              const { ctxInfo, combinedSignal } = this.preparePermissionContext(request.sessionId, request.signal)
+              await this.deps.onAuthorizeOperation?.({ ...request, signal: combinedSignal }, ctxInfo)
             },
           }
         : {}),
@@ -1633,6 +1804,7 @@ export class AcpSessionStore {
 
     for (const [opencodeId, state] of this.primarySessions.entries()) {
       if (state.kind === "prompting" && state.acpSessionId === rootAcpSessionId) {
+        this.markTurnAcceptedAndFlushSteer(opencodeId)
         let updatedModelId = state.currentModelId
         if (configUpdate._tag === "Some") {
           const nextModel = findModelConfigOption(
@@ -2135,6 +2307,12 @@ export class AcpSessionStore {
         stopReason: decoded.stopReason,
         ...(usage !== undefined ? { usage } : {}),
       }
+    } catch (error) {
+      if (input.signal?.aborted && !(error instanceof CancelTimeoutError) && isRequestCancelledError(error)) {
+        await input.conn.drainUpdates(input.acpSessionId).catch(() => {})
+        return { stopReason: "cancelled" }
+      }
+      throw error
     } finally {
       if (graceTimer !== undefined) {
         clearTimeout(graceTimer)
@@ -2149,6 +2327,20 @@ export class AcpSessionStore {
     if (input.signal?.aborted) {
       return { stopReason: "cancelled" }
     }
+    const startServingEpoch = this.servingMessageEpochs.get(input.opencodeSessionId)
+    const turnControl: ActiveTurnControl = {
+      phase: "preparing",
+      acceptedUpdate: false,
+      steered: false,
+      deferredSteers: new Set(),
+      permissionAbort: new AbortController(),
+    }
+    this.activeTurnControls.set(input.opencodeSessionId, turnControl)
+    const turnSignal = turnControl.permissionAbort.signal
+    const onInputAbort = () => {
+      turnControl.permissionAbort.abort()
+    }
+    input.signal?.addEventListener("abort", onInputAbort, { once: true })
     try {
       const cwd = this.deps.server.cwd ?? input.cwd ?? this.deps.defaultCwd
       const totalUserMessages = countUserMessages(input.prompt)
@@ -2158,10 +2350,10 @@ export class AcpSessionStore {
       try {
         const opened = await raceWithAbort(
           this.enqueueLifecycle(async () => {
-            if (input.signal?.aborted || this.closed) {
+            if (turnSignal.aborted || this.closed) {
               throw new Error("Operation aborted")
             }
-            const currentConn = await raceWithAbort(this.ensureConnection(this.storeAbort.signal), input.signal)
+            const currentConn = await raceWithAbort(this.ensureConnection(this.storeAbort.signal), turnSignal)
             const openedSession = await this.openOrResumePrimarySession({
               conn: currentConn,
               opencodeSessionId: input.opencodeSessionId,
@@ -2169,9 +2361,9 @@ export class AcpSessionStore {
               agent: input.agent,
               prompt: input.prompt,
               totalUserMessages,
-              signal: input.signal,
+              signal: turnSignal,
             })
-            if (input.signal?.aborted || this.closed) {
+            if (turnSignal.aborted || this.closed) {
               if (openedSession.createdNew && currentConn.isAlive() && !this.closed) {
                 void currentConn.context
                   .request("session/close", { sessionId: openedSession.acpSessionId })
@@ -2209,12 +2401,12 @@ export class AcpSessionStore {
             })
             return { conn: currentConn, session: openedSession }
           }),
-          input.signal,
+          turnSignal,
         )
         conn = opened.conn
         session = opened.session
       } catch (error) {
-        if (input.signal?.aborted && !this.closed) {
+        if (turnSignal.aborted && !this.closed) {
           return { stopReason: "cancelled" }
         }
         const authMessage = isAuthRequiredError(error)
@@ -2235,7 +2427,7 @@ export class AcpSessionStore {
       })
       this.syncedLiveModels = true
 
-      if (input.signal?.aborted) {
+      if (turnSignal.aborted) {
         return { stopReason: "cancelled" }
       }
 
@@ -2268,9 +2460,9 @@ export class AcpSessionStore {
                 : undefined
             },
           }),
-          input.signal,
+          turnSignal,
         )
-        await raceWithAbort(conn.drainUpdates(session.acpSessionId), input.signal)
+        await raceWithAbort(conn.drainUpdates(session.acpSessionId), turnSignal)
       } catch (error) {
         const currentState = this.primarySessions.get(input.opencodeSessionId)
         if (currentState?.kind === "ready" && currentState.pendingModelSelection) {
@@ -2278,7 +2470,7 @@ export class AcpSessionStore {
           this.primarySessions.set(input.opencodeSessionId, cleared)
         }
         this.pendingObservedSizes.delete(session.acpSessionId)
-        if (input.signal?.aborted && !this.closed) {
+        if (turnSignal.aborted && !this.closed) {
           return { stopReason: "cancelled" }
         }
         const authMessage = isAuthRequiredError(error)
@@ -2342,6 +2534,10 @@ export class AcpSessionStore {
         forwardSystemPrompt: this.deps.server.forwardSystemPrompt ?? false,
       })
 
+      if (turnSignal.aborted && !this.closed) {
+        return { stopReason: "cancelled" }
+      }
+
       if (built.blocks.length === 0) {
         const nextReady = {
           kind: "ready" as const,
@@ -2369,6 +2565,10 @@ export class AcpSessionStore {
         return { stopReason: "end_turn" }
       }
 
+      if (turnSignal.aborted && !this.closed) {
+        return { stopReason: "cancelled" }
+      }
+
       this.primarySessions.set(input.opencodeSessionId, {
         kind: "prompting",
         acpSessionId: session.acpSessionId,
@@ -2386,12 +2586,14 @@ export class AcpSessionStore {
         onUpdate: input.onUpdate,
       })
 
+      turnControl.phase = "prompting"
+      turnControl.acpSessionId = session.acpSessionId
       try {
         const response = await this.requestPromptWithCancelGrace({
           conn,
           acpSessionId: session.acpSessionId,
           blocks: built.blocks,
-          signal: input.signal,
+          signal: turnControl.permissionAbort.signal,
         })
         await this.deps.onAuthStateChange?.(undefined)
 
@@ -2461,6 +2663,10 @@ export class AcpSessionStore {
         } else if (!this.closed) {
           const current = this.primarySessions.get(input.opencodeSessionId)
           if (current && current.kind === "prompting" && current.acpSessionId === session.acpSessionId) {
+            if (turnSignal.aborted && !this.closed) {
+              return { stopReason: "cancelled" }
+            }
+
             this.primarySessions.set(input.opencodeSessionId, {
               kind: "ready",
               acpSessionId: session.acpSessionId,
@@ -2482,6 +2688,14 @@ export class AcpSessionStore {
         throw await enrichProcessCrashError(error, conn)
       }
     } finally {
+      input.signal?.removeEventListener("abort", onInputAbort)
+      turnControl.permissionAbort.abort()
+      if (this.activeTurnControls.get(input.opencodeSessionId) === turnControl) {
+        this.activeTurnControls.delete(input.opencodeSessionId)
+      }
+      if (this.servingMessageEpochs.get(input.opencodeSessionId) === startServingEpoch) {
+        this.servingMessageIds.delete(input.opencodeSessionId)
+      }
       this.armConnectionIdleTimer()
     }
   }
@@ -2553,6 +2767,10 @@ export class AcpSessionStore {
         throw new Error("ACP session/new response did not include sessionId")
       }
       acpSessionId = created.sessionId
+      this.ephemeralAcpSessions.add(acpSessionId)
+      if (input.signal) {
+        this.ephemeralAbortSignals.set(acpSessionId, input.signal)
+      }
       await raceWithAbort(conn.drainUpdates(acpSessionId), input.signal)
       const pendingSize = this.takePendingObservedSize(acpSessionId)
       const drainedConfigs = this.takePendingOpenedConfigs(acpSessionId)
@@ -2652,6 +2870,8 @@ export class AcpSessionStore {
       throw await enrichProcessCrashError(error, conn)
     } finally {
       if (acpSessionId) {
+        this.ephemeralAcpSessions.delete(acpSessionId)
+        this.ephemeralAbortSignals.delete(acpSessionId)
         this.releaseAcpSession(acpSessionId)
         if (conn.isAlive() && !cancelTimedOut) {
           let closeTimer: ReturnType<typeof setTimeout> | undefined

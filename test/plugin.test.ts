@@ -1,17 +1,27 @@
-import { agent, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk"
+import { RequestError, agent, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk"
 import type { LanguageModelV3, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { Agent, Model, Provider } from "@opencode/plugin"
+import type { Context as EffectPluginContext } from "@opencode/plugin/effect/plugin"
 import type { AISDKHooks } from "@opencode/plugin/promise/aisdk"
 import type { SelectedEvent } from "@opencode/client/promise/api"
 import type { Registration } from "@opencode/plugin/promise/registration"
-import type { SessionIdle, SessionModelRequest, SessionPrompt, SessionRetry } from "@opencode/plugin/promise/session"
-import { Schema } from "effect"
+import type {
+  SessionContext,
+  SessionIdle,
+  SessionModelRequest,
+  SessionPrompt,
+  SessionRetry,
+} from "@opencode/plugin/promise/session"
+import { Context as EffectContext, Effect, Queue, Schema, Stream } from "effect"
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdtemp, rm } from "node:fs/promises"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { connectAppWithStream } from "../src/acp/process"
-import { setupAcpProvider, type PluginRuntimeContext } from "../src/index"
+import { AcpSessionStore } from "../src/acp/session-store"
+import { parsePluginConfig } from "../src/config"
+import { resolveLatestStore } from "../src/generation-router"
+import defaultPlugin, { setupAcpProvider, type PluginRuntimeContext } from "../src/index"
 
 type ProviderTransformCb = Parameters<PluginRuntimeContext["provider"]["transform"]>[0]
 type ProviderEditorArg = Parameters<ProviderTransformCb>[0]
@@ -25,6 +35,15 @@ type AisdkHookArgs =
   | ["language", LanguageHookCb, { readonly providerID?: string }?]
 type SessionHookArgs =
   | ["prompt", (input: Pick<SessionPrompt, "sessionID">) => Promise<void> | void]
+  | [
+      "context",
+      (
+        input: Pick<SessionContext, "sessionID" | "model"> & {
+          readonly messages: ReadonlyArray<{ readonly id?: string }>
+        },
+      ) => Promise<void> | void,
+      { readonly providerID?: string }?,
+    ]
   | ["model.request", (input: SessionModelRequest) => Promise<void> | void, { readonly providerID?: string }?]
   | ["retry", (input: SessionRetry) => Promise<void> | void, { readonly providerID?: string }?]
   | ["experimental.idle", (input: SessionIdle) => Promise<void> | void]
@@ -39,6 +58,7 @@ function matchesSubscribedTypes<Type extends string>(
 }
 
 const TestSessionId = Schema.String.pipe(Schema.brand("SessionID"))
+const TestMessageId = Schema.String.pipe(Schema.brand("Session.Message.ID"))
 const TestAbsolutePath = Schema.String.pipe(Schema.brand("AbsolutePath"))
 
 async function readAllParts(stream: ReadableStream<LanguageModelV3StreamPart>): Promise<LanguageModelV3StreamPart[]> {
@@ -72,6 +92,7 @@ function createHarnessContext(input: {
   readonly failStorageGetOnceKeys?: ReadonlySet<string>
   readonly failStorageGetAlwaysKeys?: ReadonlySet<string>
   readonly denyPermissionActions?: ReadonlySet<string>
+  readonly assertEffect?: PluginRuntimeContext["permission"]["assertEffect"]
 }) {
   const storageMap = new Map<string, Schema.Json>(Object.entries(input.initialStorage ?? {}))
   const pendingStorageFailures = new Set(input.failStorageGetOnceKeys ?? [])
@@ -93,11 +114,19 @@ function createHarnessContext(input: {
 
   const recordedHooks: {
     prompt: Array<(input: Pick<SessionPrompt, "sessionID">) => Promise<void> | void>
+    context: Array<
+      (
+        input: Pick<SessionContext, "sessionID" | "model"> & {
+          readonly messages: ReadonlyArray<{ readonly id?: string }>
+        },
+      ) => Promise<void> | void
+    >
     modelRequest: Array<(input: SessionModelRequest) => Promise<void> | void>
     retry: Array<(input: SessionRetry) => Promise<void> | void>
     idle: Array<(input: SessionIdle) => Promise<void> | void>
   } = {
     prompt: [],
+    context: [],
     modelRequest: [],
     retry: [],
     idle: [],
@@ -149,6 +178,13 @@ function createHarnessContext(input: {
   const hookImpl = async (...args: SessionHookArgs): Promise<Registration> => {
     if (args[0] === "prompt") {
       recordedHooks.prompt.push(args[1])
+    } else if (args[0] === "context") {
+      const cb = args[1]
+      const providerID = args[2]?.providerID
+      recordedHooks.context.push((input) => {
+        if (providerID && String(input.model.providerID) !== providerID) return
+        return cb(input)
+      })
     } else if (args[0] === "model.request") {
       const cb = args[1]
       const providerID = args[2]?.providerID
@@ -271,6 +307,7 @@ function createHarnessContext(input: {
           throw new Error(`Denied action: ${req.action}`)
         }
       },
+      ...(input.assertEffect ? { assertEffect: input.assertEffect } : {}),
     },
     event: {
       subscribe: (opts) => {
@@ -428,7 +465,7 @@ describe("setupAcpProvider plugin integration", () => {
     expect(harness.integrations.get("acp:alpha")?.name).toBe("ACP: Agent Alpha")
     expect(registered.info.activation).toBe("enabled")
     expect(registered.models.map((m) => m.id)).toEqual([Model.ID.make("cached-model")])
-    expect(registered.models[0]?.limit.context).toBe(64_000)
+    expect(registered.models[0]?.limit.context).toBe(0)
 
     const firstModel = registered.models[0]
     expect(firstModel).toBeDefined()
@@ -482,7 +519,7 @@ describe("setupAcpProvider plugin integration", () => {
     expect(harness.getProviderReloadCount()).toBe(2)
     const reloadedModels = harness.providers.get(Provider.ID.make("acp:alpha"))?.models
     expect(reloadedModels?.map((m) => m.id)).toEqual([Model.ID.make("live-model")])
-    expect(reloadedModels?.[0]?.limit.context).toBe(256_000)
+    expect(reloadedModels?.[0]?.limit.context).toBe(0)
     expect(harness.storageMap.get("models:v2:alpha")).toEqual([
       { id: "live-model", name: "Live Model", contextLimit: 256_000 },
     ])
@@ -767,6 +804,9 @@ describe("setupAcpProvider plugin integration", () => {
     expect(harness.subscribeCalls[0]?.types).toEqual([
       "session.deleted",
       "session.execution.interrupted",
+      "session.inbox.enqueued",
+      "session.inbox.delivery.changed",
+      "session.inbox.cancelled",
       "credential.updated",
       "credential.switched",
       "integration.updated",
@@ -1103,8 +1143,8 @@ describe("setupAcpProvider plugin integration", () => {
 
     await waitUntil(() => discoverConnections === 1 && harness.getProviderReloadCount() === 1)
     const recoveredModels = harness.providers.get(Provider.ID.make("acp:alpha"))?.models ?? []
-    expect(recoveredModels.find((m) => m.id === Model.ID.make("m-main"))?.limit.context).toBe(600_000)
-    expect(recoveredModels.find((m) => m.id === Model.ID.make("m-aux"))?.limit.context).toBe(512_000)
+    expect(recoveredModels.find((m) => m.id === Model.ID.make("m-main"))?.limit.context).toBe(0)
+    expect(recoveredModels.find((m) => m.id === Model.ID.make("m-aux"))?.limit.context).toBe(0)
     expect(harness.storageMap.get("models:v2:alpha")).toEqual([
       { id: "m-main", name: "Main Model", contextLimit: 600_000 },
       { id: "m-aux", name: "Aux Model", contextLimit: 512_000 },
@@ -1149,7 +1189,7 @@ describe("setupAcpProvider plugin integration", () => {
 
     expect(connections2).toBe(0)
     expect(harness2.getProviderReloadCount()).toBe(0)
-    expect(harness2.providers.get(Provider.ID.make("acp:alpha"))?.models[0]?.limit.context).toBe(200_000)
+    expect(harness2.providers.get(Provider.ID.make("acp:alpha"))?.models[0]?.limit.context).toBe(0)
 
     for (const hook of harness2.recordedHooks.prompt) {
       await hook({ sessionID: TestSessionId.make("oc-non-acp") })
@@ -1162,7 +1202,11 @@ describe("setupAcpProvider plugin integration", () => {
     expect(connections2).toBe(1)
     expect(promptSessionOpened).toBe(false)
     expect(harness2.getProviderReloadCount()).toBe(1)
-    expect(harness2.providers.get(Provider.ID.make("acp:alpha"))?.models[0]?.limit.context).toBe(600_000)
+    expect(harness2.providers.get(Provider.ID.make("acp:alpha"))?.models[0]?.limit.context).toBe(0)
+    expect(harness2.storageMap.get("models:v2:alpha")).toEqual([
+      { id: "m-main", name: "Main Model", contextLimit: 600_000 },
+      { id: "m-aux", name: "Aux Model" },
+    ])
 
     harness2.pushEvent({
       id: "ev-int-upd",
@@ -1373,7 +1417,17 @@ describe("setupAcpProvider plugin integration", () => {
     expect(providerModel?.compatibility?.requireReasoning).toBe(false)
     expect(providerModel?.capabilities.tools).toBe(false)
     expect(providerModel?.capabilities.input).toEqual(["text"])
-    expect(providerModel?.limit.context).toBe(320_000)
+    expect(providerModel?.limit.context).toBe(0)
+    expect(harness.storageMap.get("models:v2:alpha")).toEqual([
+      {
+        id: "m-main",
+        name: "Custom Main",
+        reasoning: false,
+        toolCall: false,
+        attachment: false,
+        contextLimit: 320_000,
+      },
+    ])
     if (!providerModel) return
 
     const langEvent: AISDKHooks["language"] = { model: providerModel, sdk: {}, options: {} }
@@ -1463,5 +1517,1085 @@ describe("setupAcpProvider plugin integration", () => {
       "[Previous Assistant Turn]\nother-provider-a",
       "[User]\nturn-three",
     ])
+  })
+
+  test("routes cached LanguageModelV3 across plugin reloads by generation header and fails closed on retired generation", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "opencode-acp-gen-router-"))
+    tempDirs.push(dir)
+
+    let gen1Prompts = 0
+    let gen2Prompts = 0
+
+    const makeGenAgent = (label: "gen1" | "gen2") => {
+      const app = agent({ name: `gen-${label}` })
+      app.onRequest("initialize", async () => ({
+        protocolVersion: PROTOCOL_VERSION,
+        agentCapabilities: { loadSession: false },
+      }))
+      app.onRequest("session/new", async () => ({
+        sessionId: `${label}-s1`,
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            type: "select",
+            currentValue: "m1",
+            options: [{ value: "m1", name: "Model 1" }],
+          },
+        ],
+      }))
+      app.onRequest("session/prompt", async ({ client }) => {
+        if (label === "gen1") gen1Prompts++
+        else gen2Prompts++
+        await client.notify("session/update", {
+          sessionId: `${label}-s1`,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `served-by-${label}` } },
+        })
+        return { stopReason: "end_turn" }
+      })
+      return app
+    }
+
+    const harness1 = createHarnessContext({
+      directory: dir,
+      options: { servers: { alpha: { command: "alpha-acp", name: "Alpha", models: ["m1"] } } },
+    })
+    const cleanup1 = await setupAcpProvider(harness1.ctx, {
+      connectClient: async (app) => {
+        const c2a = new TransformStream<Uint8Array, Uint8Array>()
+        const a2c = new TransformStream<Uint8Array, Uint8Array>()
+        void makeGenAgent("gen1").connect(ndJsonStream(a2c.writable, c2a.readable))
+        return connectAppWithStream(app, ndJsonStream(c2a.writable, a2c.readable))
+      },
+    })
+    if (cleanup1) cleanups.push(cleanup1)
+
+    await waitUntil(() => harness1.getProviderReloadCount() === 1)
+    const model1 = harness1.providers.get(Provider.ID.make("acp:alpha"))?.models[0]
+    expect(model1).toBeDefined()
+    if (!model1) return
+
+    const sdkEv: AISDKHooks["sdk"] = { model: model1, package: "opencode-acp-provider:alpha", options: {} }
+    for (const hook of harness1.sdkHooks) await hook(sdkEv)
+    const sdk = sdkEv.sdk
+    expect(sdk).toBeDefined()
+    if (!sdk || typeof sdk !== "object" || !("languageModel" in sdk)) return
+    const languageModelFactory: (id: string) => LanguageModelV3 = sdk.languageModel
+    const cachedLanguageModel = languageModelFactory("m1")
+
+    const sid = TestSessionId.make("oc-gen-1")
+    const gen1Headers: Record<string, string> = {}
+    for (const hook of harness1.recordedHooks.modelRequest) {
+      await hook({
+        sessionID: sid,
+        agent: Agent.ID.make("build"),
+        model: { providerID: Provider.ID.make("acp:alpha"), id: Model.ID.make("m1") },
+        kind: "primary",
+        headers: gen1Headers,
+      })
+    }
+    const gen1Id = gen1Headers["x-acp-generation"]
+    expect(typeof gen1Id).toBe("string")
+    expect(gen1Id?.length).toBeGreaterThan(0)
+
+    const gen1Res = await cachedLanguageModel.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "turn1" }] }],
+      headers: gen1Headers,
+    })
+    const gen1Parts = await readAllParts(gen1Res.stream)
+    expect(gen1Parts.some((p) => p.type === "text-delta" && p.delta === "served-by-gen1")).toBe(true)
+    expect(gen1Prompts).toBe(1)
+
+    await cleanup1?.()
+
+    const retiredRes = await cachedLanguageModel.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "turn-retired" }] }],
+      headers: gen1Headers,
+    })
+    const retiredParts = await readAllParts(retiredRes.stream)
+    const retiredErr = retiredParts.find((p) => p.type === "error")
+    expect(retiredErr).toBeDefined()
+    expect(gen1Prompts).toBe(1)
+
+    const harness2 = createHarnessContext({
+      directory: dir,
+      options: { servers: { alpha: { command: "alpha-acp", name: "Alpha", models: ["m1"] } } },
+    })
+    const cleanup2 = await setupAcpProvider(harness2.ctx, {
+      connectClient: async (app) => {
+        const c2a = new TransformStream<Uint8Array, Uint8Array>()
+        const a2c = new TransformStream<Uint8Array, Uint8Array>()
+        void makeGenAgent("gen2").connect(ndJsonStream(a2c.writable, c2a.readable))
+        return connectAppWithStream(app, ndJsonStream(c2a.writable, a2c.readable))
+      },
+    })
+    if (cleanup2) cleanups.push(cleanup2)
+
+    const gen2Headers: Record<string, string> = {}
+    for (const hook of harness2.recordedHooks.modelRequest) {
+      await hook({
+        sessionID: sid,
+        agent: Agent.ID.make("build"),
+        model: { providerID: Provider.ID.make("acp:alpha"), id: Model.ID.make("m1") },
+        kind: "primary",
+        headers: gen2Headers,
+      })
+    }
+    expect(gen2Headers["x-acp-generation"]).not.toBe(gen1Id)
+
+    const gen2Res = await cachedLanguageModel.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "turn2" }] }],
+      headers: gen2Headers,
+    })
+    const gen2Parts = await readAllParts(gen2Res.stream)
+    expect(gen2Parts.some((p) => p.type === "text-delta" && p.delta === "served-by-gen2")).toBe(true)
+    expect(gen1Prompts).toBe(1)
+    expect(gen2Prompts).toBe(1)
+
+    const headerlessRes = await cachedLanguageModel.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "turn3-headerless" }] }],
+    })
+    const headerlessParts = await readAllParts(headerlessRes.stream)
+    expect(headerlessParts.some((p) => p.type === "text-delta" && p.delta === "served-by-gen2")).toBe(true)
+    expect(gen2Prompts).toBe(2)
+
+    const otherDirHarness = createHarnessContext({
+      directory: `${dir}-other`,
+      options: { servers: { alpha: { command: "alpha-acp", name: "Alpha", models: ["m1"] } } },
+    })
+    const otherTransformThrow: PluginRuntimeContext = {
+      ...otherDirHarness.ctx,
+      provider: {
+        transform: async () => {
+          throw new Error("transform failed")
+        },
+        reload: otherDirHarness.ctx.provider.reload,
+      },
+    }
+    await expect(setupAcpProvider(otherTransformThrow)).rejects.toThrow("transform failed")
+    expect(resolveLatestStore(`${dir}-other`, "acp:alpha")).toBeUndefined()
+  })
+
+  test("interrupts pending Effect permission fiber and runs finalizer on abort, premature steer, or operation authorize", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "opencode-acp-fiber-perm-"))
+    tempDirs.push(dir)
+    const sampleFile = join(dir, "sample.txt")
+    await writeFile(sampleFile, "hello fiber", "utf8")
+
+    let finalizerCount = 0
+    let pendingEntered = false
+    let permissionOutcomeFromAgent = ""
+    let mode: "perm-abort" | "perm-premature-steer" | "fs-abort" = "perm-abort"
+    let fsErrorText = ""
+
+    const makePermissionAgent = () => {
+      const app = agent({ name: "fiber-perm-agent" })
+      app.onRequest("initialize", async () => ({
+        protocolVersion: PROTOCOL_VERSION,
+        agentCapabilities: { loadSession: false },
+      }))
+      app.onRequest("session/new", async () => ({
+        sessionId: "fp-s1",
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            type: "select",
+            currentValue: "m1",
+            options: [{ value: "m1", name: "Model 1" }],
+          },
+        ],
+      }))
+      app.onRequest("session/prompt", async ({ client }) => {
+        if (mode === "fs-abort") {
+          try {
+            await client.request("fs/read_text_file", { sessionId: "fp-s1", path: "sample.txt" })
+          } catch (error) {
+            fsErrorText = error instanceof Error ? error.message : String(error)
+          }
+          return { stopReason: "cancelled" }
+        }
+        const res = await client.request("session/request_permission", {
+          sessionId: "fp-s1",
+          toolCall: { toolCallId: "tc-1", title: "Run shell", kind: "execute", rawInput: { command: "sleep 10" } },
+          options: [
+            { optionId: "allow_once", kind: "allow_once", name: "Allow" },
+            { optionId: "reject_once", kind: "reject_once", name: "Reject" },
+          ],
+        })
+        if (typeof res === "object" && res !== null && "outcome" in res) {
+          const outcomeObj = res.outcome
+          if (typeof outcomeObj === "object" && outcomeObj !== null && "outcome" in outcomeObj) {
+            permissionOutcomeFromAgent = String(outcomeObj.outcome)
+          }
+        }
+        return { stopReason: "cancelled" }
+      })
+      return app
+    }
+
+    const harness = createHarnessContext({
+      directory: dir,
+      options: { servers: { alpha: { command: "alpha-acp", name: "Alpha", models: ["m1"] } } },
+      assertEffect: () =>
+        Effect.callback<void, Error>((_resume) => {
+          pendingEntered = true
+          return Effect.sync(() => {
+            finalizerCount++
+          })
+        }),
+    })
+    const cleanup = await setupAcpProvider(harness.ctx, {
+      connectClient: async (app) => {
+        const c2a = new TransformStream<Uint8Array, Uint8Array>()
+        const a2c = new TransformStream<Uint8Array, Uint8Array>()
+        void makePermissionAgent().connect(ndJsonStream(a2c.writable, c2a.readable))
+        return connectAppWithStream(app, ndJsonStream(c2a.writable, a2c.readable))
+      },
+    })
+    if (cleanup) cleanups.push(cleanup)
+
+    await waitUntil(() => harness.getProviderReloadCount() === 1)
+    const model = harness.providers.get(Provider.ID.make("acp:alpha"))?.models[0]
+    expect(model).toBeDefined()
+    if (!model) return
+
+    const langEv: AISDKHooks["language"] = { model, sdk: {}, options: {} }
+    for (const hook of harness.languageHooks) await hook(langEv)
+    expect(langEv.language).toBeDefined()
+    if (!langEv.language) return
+
+    const sid = TestSessionId.make("oc-fiber-1")
+    const headers: Record<string, string> = {}
+    for (const hook of harness.recordedHooks.modelRequest) {
+      await hook({
+        sessionID: sid,
+        agent: Agent.ID.make("build"),
+        model: { providerID: Provider.ID.make("acp:alpha"), id: Model.ID.make("m1") },
+        kind: "primary",
+        headers,
+      })
+    }
+
+    const turnAbort = new AbortController()
+    const streamRes = await langEv.language.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "hang on permission" }] }],
+      headers,
+      abortSignal: turnAbort.signal,
+    })
+
+    await waitUntil(() => pendingEntered)
+    expect(finalizerCount).toBe(0)
+
+    turnAbort.abort()
+    await readAllParts(streamRes.stream)
+
+    await waitUntil(() => finalizerCount === 1)
+    expect(finalizerCount).toBe(1)
+    expect(permissionOutcomeFromAgent).toBe("cancelled")
+
+    mode = "perm-premature-steer"
+    pendingEntered = false
+    permissionOutcomeFromAgent = ""
+    const steerStream = await langEv.language.doStream({
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "hang on permission" }] },
+        { role: "assistant", content: [{ type: "text", text: "ok" }] },
+        { role: "user", content: [{ type: "text", text: "premature perm turn" }] },
+      ],
+      headers,
+    })
+    await waitUntil(() => pendingEntered)
+    harness.pushEvent({
+      id: "ev-premature-steer",
+      created: Date.now(),
+      type: "session.inbox.enqueued",
+      durable: { aggregateID: "oc-fiber-1", seq: 1, version: 1 },
+      data: {
+        sessionID: sid,
+        inboxID: TestMessageId.make("msg-premature-steer"),
+        item: { type: "user", payload: { text: "steer" }, delivery: "steer" },
+      },
+    })
+    await readAllParts(steerStream.stream)
+    await waitUntil(() => finalizerCount === 2)
+    expect(permissionOutcomeFromAgent).toBe("cancelled")
+
+    mode = "fs-abort"
+    pendingEntered = false
+    const fsAbort = new AbortController()
+    const fsStream = await langEv.language.doStream({
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "hang on permission" }] },
+        { role: "assistant", content: [{ type: "text", text: "ok" }] },
+        { role: "user", content: [{ type: "text", text: "premature perm turn" }] },
+        { role: "assistant", content: [{ type: "text", text: "ok2" }] },
+        { role: "user", content: [{ type: "text", text: "fs perm abort" }] },
+      ],
+      headers,
+      abortSignal: fsAbort.signal,
+    })
+    await waitUntil(() => pendingEntered)
+    fsAbort.abort()
+    await readAllParts(fsStream.stream)
+    await waitUntil(() => finalizerCount === 3)
+    expect(fsErrorText).toContain("Permission interrupted")
+  })
+
+  test("executes default @opencode/plugin/effect entrypoint inside Effect.scoped with acquireRelease and runtime runFork", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "opencode-acp-effect-entry-"))
+    tempDirs.push(dir)
+
+    const outcomeFile = join(dir, "perm-outcome.txt")
+    const inlineAgent = [
+      'import { createInterface } from "node:readline";',
+      'import { writeFileSync } from "node:fs";',
+      "const rl = createInterface({ input: process.stdin });",
+      'const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");',
+      "let promptReqId;",
+      'rl.on("line", (line) => {',
+      "  if (!line.trim()) return;",
+      "  const req = JSON.parse(line);",
+      '  if (req.method === "initialize") {',
+      "    send({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: false } } });",
+      '  } else if (req.method === "session/new") {',
+      "    send({ jsonrpc: '2.0', id: req.id, result: { sessionId: 'eff-s1' } });",
+      '  } else if (req.method === "session/close") {',
+      "    send({ jsonrpc: '2.0', id: req.id, result: {} });",
+      '  } else if (req.method === "session/prompt") {',
+      "    promptReqId = req.id;",
+      "    send({ jsonrpc: '2.0', id: 99, method: 'session/request_permission', params: { sessionId: 'eff-s1', toolCall: { toolCallId: 'tc-eff', title: 'Read', kind: 'read', rawInput: { path: 'a.txt' } }, options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }, { optionId: 'reject', name: 'Reject', kind: 'reject_once' }] } });",
+      "  } else if (req.id === 99) {",
+      "    const outcome = req.result?.outcome?.outcome ?? 'unknown';",
+      `    writeFileSync(${JSON.stringify(outcomeFile)}, String(outcome));`,
+      "    if (promptReqId !== undefined) send({ jsonrpc: '2.0', id: promptReqId, result: { stopReason: 'cancelled' } });",
+      "  }",
+      "});",
+    ].join("\n")
+
+    const TestService = EffectContext.Service<{ readonly tag: string }>("TestEffectService")
+    const queue = await Effect.runPromise(Queue.unbounded<unknown>())
+    const registeredProviders: string[] = []
+    const registeredModels: Array<Parameters<ProviderEditorArg["add"]>[0]["models"][number]> = []
+    const languageHooks: Array<(ev: AISDKHooks["language"]) => Effect.Effect<void, unknown>> = []
+    const modelRequestHooks: Array<(ev: SessionModelRequest) => Effect.Effect<void, unknown>> = []
+    let permissionEntered = false
+    let permissionFinalizerRan = false
+    let observedServiceTag: string | undefined
+
+    const matchesTarget = <T>(_v: unknown): _v is T => true
+    const coerceEffect = <T>(v: unknown): T => {
+      if (matchesTarget<T>(v)) return v
+      throw new Error("unreachable")
+    }
+
+    const fakeEffectCtx = coerceEffect<EffectPluginContext>({
+      app: {},
+      location: { directory: TestAbsolutePath.make(dir) },
+      options: {
+        servers: {
+          alpha: { command: process.execPath, args: ["-e", inlineAgent], name: "Alpha", models: ["m1"] },
+        },
+      },
+      storage: {
+        get: () => Effect.succeed(undefined),
+        set: () => Effect.void,
+        remove: () => Effect.void,
+      },
+      model: {
+        default: () => Effect.succeed({ location: { directory: TestAbsolutePath.make(dir) }, data: undefined }),
+      },
+      provider: {
+        transform: (cb: (editor: ProviderEditorArg) => void) =>
+          Effect.sync(() => {
+            cb({
+              list: () => [],
+              get: () => undefined,
+              add: (entry) => {
+                registeredProviders.push(String(entry.info.id))
+                registeredModels.push(...entry.models)
+              },
+              update: () => {},
+              remove: () => {},
+              models: { set: () => {}, update: () => {}, remove: () => {} },
+            })
+            return { dispose: Effect.void }
+          }),
+        reload: () => Effect.void,
+      },
+      integration: {
+        transform: () => Effect.succeed({ dispose: Effect.void }),
+        reload: () => Effect.void,
+        connection: {
+          active: () => Effect.succeed(undefined),
+          resolve: () => Effect.succeed(undefined),
+          status: () => Effect.void,
+        },
+      },
+      aisdk: {
+        hook: (name: string, cb: (ev: AISDKHooks["language"]) => Effect.Effect<void, unknown>) =>
+          Effect.sync(() => {
+            if (name === "language") languageHooks.push(cb)
+            return { dispose: Effect.void }
+          }),
+      },
+      session: {
+        get: () => Effect.succeed({}),
+        hook: (name: string, cb: (ev: SessionModelRequest) => Effect.Effect<void, unknown>) =>
+          Effect.sync(() => {
+            if (name === "model.request") modelRequestHooks.push(cb)
+            return { dispose: Effect.void }
+          }),
+      },
+      permission: {
+        assert: () =>
+          Effect.gen(function* () {
+            const svc = yield* TestService
+            observedServiceTag = svc.tag
+            permissionEntered = true
+            yield* Effect.callback<void, Error>(() =>
+              Effect.sync(() => {
+                permissionFinalizerRan = true
+              }),
+            )
+          }),
+      },
+      event: {
+        subscribe: () => Stream.fromQueue(queue),
+      },
+    })
+
+    const runEffectProgram = Effect.scoped(
+      Effect.gen(function* () {
+        yield* coerceEffect<Effect.Effect<void, never>>(defaultPlugin.effect(fakeEffectCtx))
+        expect(registeredProviders).toEqual(["acp:alpha"])
+        expect(resolveLatestStore(dir, "acp:alpha")).toBeDefined()
+        const service = yield* TestService
+        expect(service.tag).toBe("ok")
+
+        const model = registeredModels[0]
+        expect(model).toBeDefined()
+        if (!model || !modelRequestHooks[0] || !languageHooks[0]) {
+          throw new Error("missing model or hooks")
+        }
+
+        const sid = TestSessionId.make("oc-effect-entry-1")
+        const headers: Record<string, string> = {}
+        yield* coerceEffect<Effect.Effect<void, never>>(
+          modelRequestHooks[0]({
+            sessionID: sid,
+            agent: Agent.ID.make("build"),
+            model: { providerID: Provider.ID.make("acp:alpha"), id: Model.ID.make("m1") },
+            kind: "primary",
+            headers,
+          }),
+        )
+        const langEv: AISDKHooks["language"] = { model, sdk: {}, options: {} }
+        yield* coerceEffect<Effect.Effect<void, never>>(languageHooks[0](langEv))
+        expect(langEv.language).toBeDefined()
+        if (!langEv.language) return
+
+        const turnAbort = new AbortController()
+        const streamRes = yield* Effect.promise(
+          () =>
+            langEv.language?.doStream({
+              prompt: [{ role: "user", content: [{ type: "text", text: "trigger effect permission" }] }],
+              headers,
+              abortSignal: turnAbort.signal,
+            }) ?? Promise.reject(new Error("missing language")),
+        )
+        const streamDone = readAllParts(streamRes.stream)
+        yield* Effect.promise(() => waitUntil(() => permissionEntered))
+        expect(observedServiceTag).toBe("ok")
+        turnAbort.abort()
+        yield* Effect.promise(() => streamDone)
+        yield* Effect.promise(() => waitUntil(() => permissionFinalizerRan))
+        const recordedOutcome = yield* Effect.promise(async () => {
+          for (let attempt = 0; attempt < 100; attempt++) {
+            const raw = await readFile(outcomeFile, "utf8").catch(() => "")
+            if (raw) return raw
+            await Bun.sleep(10)
+          }
+          return ""
+        })
+        expect(recordedOutcome).toBe("cancelled")
+      }).pipe(Effect.provideService(TestService, { tag: "ok" })),
+    )
+
+    await Effect.runPromise(coerceEffect<Effect.Effect<void, never, never>>(runEffectProgram))
+    expect(resolveLatestStore(dir, "acp:alpha")).toBeUndefined()
+    expect(permissionFinalizerRan).toBe(true)
+    await Effect.runPromise(Queue.shutdown(queue))
+  })
+
+  test("handles inbox steer, ignores self and non-user messages, supports -32800 cancel, cancel-grace timeout, and early withdrawal", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "opencode-acp-inbox-steer-"))
+    tempDirs.push(dir)
+
+    const sessionNewIds: string[] = []
+    const promptsReceived: Array<{ readonly sessionId: string; readonly text: string }> = []
+    let releaseFirstTurn: (() => void) | undefined
+    let firstTurnCancelled = false
+    let turnNumber = 0
+    let releaseEarlyTurn: (() => void) | undefined
+    let earlyTurnCancelled = false
+    let releasePromotingTurn: (() => void) | undefined
+    let promotingTurnCancelled = false
+    let openTurn4Gate: (() => void) | undefined
+    let enterTurn4Gate = false
+    let reject32800OnCancel = false
+
+    const makeSteerAgent = () => {
+      const app = agent({ name: "steer-agent" })
+      app.onRequest("initialize", async () => ({
+        protocolVersion: PROTOCOL_VERSION,
+        agentCapabilities: { loadSession: true },
+      }))
+      app.onRequest("session/new", async () => {
+        const id = `steer-s${sessionNewIds.length + 1}`
+        sessionNewIds.push(id)
+        return {
+          sessionId: id,
+          configOptions: [
+            {
+              id: "model",
+              name: "Model",
+              category: "model",
+              type: "select",
+              currentValue: "m1",
+              options: [{ value: "m1", name: "Model 1" }],
+            },
+          ],
+        }
+      })
+      app.onNotification("session/cancel", async () => {
+        if (turnNumber === 1) {
+          firstTurnCancelled = true
+          releaseFirstTurn?.()
+        } else if (turnNumber === 3) {
+          promotingTurnCancelled = true
+          releasePromotingTurn?.()
+        } else if (turnNumber === 4) {
+          earlyTurnCancelled = true
+          releaseEarlyTurn?.()
+        }
+      })
+      app.onRequest("session/prompt", async ({ client, params: rawParams }) => {
+        turnNumber++
+        const currentTurn = turnNumber
+        const params = Schema.decodeUnknownSync(
+          Schema.Struct({
+            sessionId: Schema.String,
+            prompt: Schema.Array(Schema.Struct({ text: Schema.optional(Schema.String) })),
+          }),
+        )(rawParams)
+        const text = params.prompt.map((b) => b.text ?? "").join("\n")
+        promptsReceived.push({ sessionId: params.sessionId, text })
+
+        if (currentTurn === 4 && enterTurn4Gate) {
+          await new Promise<void>((resolve) => {
+            openTurn4Gate = resolve
+          })
+        }
+
+        await client.notify("session/update", {
+          sessionId: params.sessionId,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `start-${currentTurn}` } },
+        })
+
+        if (currentTurn === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirstTurn = resolve
+          })
+          return { stopReason: firstTurnCancelled ? "cancelled" : "end_turn" }
+        }
+        if (currentTurn === 3) {
+          await new Promise<void>((resolve) => {
+            releasePromotingTurn = resolve
+          })
+          if (reject32800OnCancel) {
+            throw new RequestError(-32800, "Request cancelled")
+          }
+          return { stopReason: promotingTurnCancelled ? "cancelled" : "end_turn" }
+        }
+        if (currentTurn === 4) {
+          await new Promise<void>((resolve) => {
+            releaseEarlyTurn = resolve
+          })
+          return { stopReason: earlyTurnCancelled ? "cancelled" : "end_turn" }
+        }
+        return { stopReason: "end_turn" }
+      })
+      return app
+    }
+
+    const harness = createHarnessContext({
+      directory: dir,
+      options: { servers: { alpha: { command: "alpha-acp", name: "Alpha", models: ["m1"] } } },
+    })
+    const cleanup = await setupAcpProvider(harness.ctx, {
+      connectClient: async (app) => {
+        const c2a = new TransformStream<Uint8Array, Uint8Array>()
+        const a2c = new TransformStream<Uint8Array, Uint8Array>()
+        void makeSteerAgent().connect(ndJsonStream(a2c.writable, c2a.readable))
+        return connectAppWithStream(app, ndJsonStream(c2a.writable, a2c.readable))
+      },
+    })
+    if (cleanup) cleanups.push(cleanup)
+
+    await waitUntil(() => harness.getProviderReloadCount() === 1)
+    const model = harness.providers.get(Provider.ID.make("acp:alpha"))?.models[0]
+    expect(model).toBeDefined()
+    if (!model) return
+
+    const langEv: AISDKHooks["language"] = { model, sdk: {}, options: {} }
+    for (const hook of harness.languageHooks) await hook(langEv)
+    expect(langEv.language).toBeDefined()
+    if (!langEv.language) return
+    const lm = langEv.language
+
+    const sid = TestSessionId.make("oc-steer-1")
+    const headers: Record<string, string> = {}
+    for (const hook of harness.recordedHooks.modelRequest) {
+      await hook({
+        sessionID: sid,
+        agent: Agent.ID.make("build"),
+        model: { providerID: Provider.ID.make("acp:alpha"), id: Model.ID.make("m1") },
+        kind: "primary",
+        headers,
+      })
+    }
+
+    for (const hook of harness.recordedHooks.context) {
+      await hook({
+        sessionID: sid,
+        model: { providerID: Provider.ID.make("acp:alpha"), id: Model.ID.make("m1") },
+        messages: [{ id: "msg-own-1" }],
+      })
+    }
+
+    const turn1Stream = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "first turn" }] }],
+      headers,
+    })
+    await waitUntil(() => turnNumber === 1)
+
+    for (const hook of harness.recordedHooks.context) {
+      await hook({
+        sessionID: sid,
+        model: { providerID: Provider.ID.make("acp:alpha"), id: Model.ID.make("m1") },
+        messages: [{ id: "msg-aux-2" }],
+      })
+    }
+
+    harness.pushEvent({
+      id: "ev-self",
+      created: Date.now(),
+      type: "session.inbox.enqueued",
+      durable: { aggregateID: "oc-steer-1", seq: 1, version: 1 },
+      data: {
+        sessionID: sid,
+        inboxID: TestMessageId.make("msg-own-1"),
+        item: { type: "user", payload: { text: "first turn" }, delivery: "steer" },
+      },
+    })
+    harness.pushEvent({
+      id: "ev-non-user",
+      created: Date.now(),
+      type: "session.inbox.enqueued",
+      durable: { aggregateID: "oc-steer-1", seq: 2, version: 1 },
+      data: {
+        sessionID: sid,
+        inboxID: TestMessageId.make("msg-synth-1"),
+        item: { type: "synthetic", payload: { text: "wake" }, delivery: "queue" },
+      },
+    })
+    harness.pushEvent({
+      id: "ev-non-user-promote",
+      created: Date.now(),
+      type: "session.inbox.delivery.changed",
+      durable: { aggregateID: "oc-steer-1", seq: 3, version: 1 },
+      data: {
+        sessionID: sid,
+        inboxID: TestMessageId.make("msg-synth-1"),
+        delivery: "steer",
+      },
+    })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(firstTurnCancelled).toBe(false)
+
+    harness.pushEvent({
+      id: "ev-steer",
+      created: Date.now(),
+      type: "session.inbox.enqueued",
+      durable: { aggregateID: "oc-steer-1", seq: 4, version: 1 },
+      data: {
+        sessionID: sid,
+        inboxID: TestMessageId.make("msg-steer-2"),
+        item: { type: "user", payload: { text: "steered follow-up" }, delivery: "steer" },
+      },
+    })
+
+    const turn1Parts = await readAllParts(turn1Stream.stream)
+    expect(firstTurnCancelled).toBe(true)
+    expect(turn1Parts.some((p) => p.type === "finish")).toBe(true)
+
+    const turn2Stream = await lm.doStream({
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "first turn" }] },
+        { role: "assistant", content: [{ type: "text", text: "start-1" }] },
+        { role: "user", content: [{ type: "text", text: "steered follow-up" }] },
+      ],
+      headers,
+    })
+    await readAllParts(turn2Stream.stream)
+    expect(sessionNewIds).toEqual(["steer-s1", "steer-s2"])
+    expect(promptsReceived[1]).toEqual({ sessionId: "steer-s2", text: "steered follow-up" })
+
+    reject32800OnCancel = true
+    const turn3Stream = await lm.doStream({
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "first turn" }] },
+        { role: "assistant", content: [{ type: "text", text: "start-1" }] },
+        { role: "user", content: [{ type: "text", text: "steered follow-up" }] },
+        { role: "assistant", content: [{ type: "text", text: "start-2" }] },
+        { role: "user", content: [{ type: "text", text: "third turn" }] },
+      ],
+      headers,
+    })
+    await waitUntil(() => turnNumber === 3)
+
+    harness.pushEvent({
+      id: "ev-q",
+      created: Date.now(),
+      type: "session.inbox.enqueued",
+      durable: { aggregateID: "oc-steer-1", seq: 5, version: 1 },
+      data: {
+        sessionID: sid,
+        inboxID: TestMessageId.make("msg-promoted"),
+        item: { type: "user", payload: { text: "promoted" }, delivery: "queue" },
+      },
+    })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(promotingTurnCancelled).toBe(false)
+
+    harness.pushEvent({
+      id: "ev-promote",
+      created: Date.now(),
+      type: "session.inbox.delivery.changed",
+      durable: { aggregateID: "oc-steer-1", seq: 6, version: 1 },
+      data: {
+        sessionID: sid,
+        inboxID: TestMessageId.make("msg-promoted"),
+        delivery: "steer",
+      },
+    })
+    const turn3Parts = await readAllParts(turn3Stream.stream)
+    expect(promotingTurnCancelled).toBe(true)
+    expect(turn3Parts.some((p) => p.type === "error")).toBe(false)
+    expect(turn3Parts.some((p) => p.type === "finish")).toBe(true)
+
+    enterTurn4Gate = true
+    const turn4StreamPromise = lm.doStream({
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "first turn" }] },
+        { role: "assistant", content: [{ type: "text", text: "start-1" }] },
+        { role: "user", content: [{ type: "text", text: "steered follow-up" }] },
+        { role: "assistant", content: [{ type: "text", text: "start-2" }] },
+        { role: "user", content: [{ type: "text", text: "third turn" }] },
+        { role: "assistant", content: [{ type: "text", text: "start-3" }] },
+        { role: "user", content: [{ type: "text", text: "fourth turn" }] },
+      ],
+      headers,
+    })
+    await waitUntil(() => turnNumber === 4)
+    harness.pushEvent({
+      id: "ev-withdraw-add",
+      created: Date.now(),
+      type: "session.inbox.enqueued",
+      durable: { aggregateID: "oc-steer-1", seq: 7, version: 1 },
+      data: {
+        sessionID: sid,
+        inboxID: TestMessageId.make("msg-withdrawn"),
+        item: { type: "user", payload: { text: "nevermind" }, delivery: "steer" },
+      },
+    })
+    harness.pushEvent({
+      id: "ev-withdraw-cancel",
+      created: Date.now(),
+      type: "session.inbox.cancelled",
+      durable: { aggregateID: "oc-steer-1", seq: 8, version: 1 },
+      data: {
+        sessionID: sid,
+        inboxID: TestMessageId.make("msg-withdrawn"),
+      },
+    })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    openTurn4Gate?.()
+    const turn4Stream = await turn4StreamPromise
+    await waitUntil(() => releaseEarlyTurn !== undefined)
+    await new Promise((resolve) => setTimeout(resolve, 15))
+    expect(earlyTurnCancelled).toBe(false)
+    releaseEarlyTurn?.()
+    await readAllParts(turn4Stream.stream)
+    expect(earlyTurnCancelled).toBe(false)
+
+    const hungConfig = parsePluginConfig({
+      servers: { alpha: { command: "alpha-acp", name: "Alpha", models: ["m1"] } },
+    })
+    const hungServer = hungConfig.servers[0]
+    expect(hungServer).toBeDefined()
+    if (!hungServer) return
+
+    let hungPromptCalls = 0
+    let hungSessions = 0
+    let hungChunkSeen = false
+    let releaseHungTurn: (() => void) | undefined
+    const hungApp = agent({ name: "hung-steer-agent" })
+      .onRequest("initialize", async () => ({
+        protocolVersion: PROTOCOL_VERSION,
+        agentCapabilities: { loadSession: false },
+      }))
+      .onRequest("session/new", async () => {
+        hungSessions++
+        return { sessionId: `hung-s${hungSessions}` }
+      })
+      .onNotification("session/cancel", async () => {})
+      .onRequest("session/close", async () => ({}))
+      .onRequest("session/prompt", async ({ client, params }) => {
+        hungPromptCalls++
+        if (hungPromptCalls === 1) {
+          await client.notify("session/update", {
+            sessionId: params.sessionId,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hanging" } },
+          })
+          await new Promise<void>((resolve) => {
+            releaseHungTurn = resolve
+          })
+        }
+        return { stopReason: "end_turn" }
+      })
+
+    const hungStore = new AcpSessionStore({
+      server: hungServer,
+      defaultCwd: dir,
+      cancelGraceMs: 25,
+      connectClient: async (app) => {
+        const c2a = new TransformStream<Uint8Array, Uint8Array>()
+        const a2c = new TransformStream<Uint8Array, Uint8Array>()
+        void hungApp.connect(ndJsonStream(a2c.writable, c2a.readable))
+        return connectAppWithStream(app, ndJsonStream(c2a.writable, a2c.readable))
+      },
+    })
+
+    try {
+      const turn1Promise = hungStore.runPromptTurn({
+        opencodeSessionId: "hung-oc-1",
+        agent: "build",
+        kind: "primary",
+        modelId: "m1",
+        prompt: [{ role: "user", content: [{ type: "text", text: "hang me" }] }],
+        onUpdate: () => {
+          hungChunkSeen = true
+        },
+      })
+      await waitUntil(() => hungChunkSeen)
+
+      hungStore.handleInboxEvent({
+        type: "session.inbox.enqueued",
+        sessionID: "hung-oc-1",
+        inboxID: "steer-hung",
+        itemType: "user",
+        delivery: "steer",
+      })
+
+      let turn1ErrorName: string | undefined
+      try {
+        await turn1Promise
+      } catch (error) {
+        if (error instanceof Error) {
+          turn1ErrorName = error.name
+        }
+      }
+      expect(turn1ErrorName).toBe("CancelTimeoutError")
+
+      const turn2Result = await hungStore.runPromptTurn({
+        opencodeSessionId: "hung-oc-1",
+        agent: "build",
+        kind: "primary",
+        modelId: "m1",
+        prompt: [{ role: "user", content: [{ type: "text", text: "after timeout" }] }],
+        onUpdate: () => {},
+      })
+      expect(turn2Result.stopReason).toBe("end_turn")
+      expect(hungSessions).toBe(2)
+    } finally {
+      releaseHungTurn?.()
+      await hungStore.closeAll()
+    }
+  })
+
+  test("isolates concurrent ephemeral permissions from shared primary turn and cancels preparing turns before session/prompt", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "opencode-acp-isolation-prep-"))
+    tempDirs.push(dir)
+    await writeFile(join(dir, "eph.txt"), "ephemeral-ok", "utf8")
+
+    const cfg = parsePluginConfig({
+      servers: { alpha: { command: "alpha-acp", name: "Alpha", models: ["m1", "m2"] } },
+    })
+    const server = cfg.servers[0]
+    expect(server).toBeDefined()
+    if (!server) return
+
+    let sessions = 0
+    let primaryCancelled = false
+    let releasePrimary: (() => void) | undefined
+    let releaseConfig: (() => void) | undefined
+    let configEntered = false
+    let prepPromptCalls = 0
+    let ephAuthEntered = false
+    let releaseEphAuth: (() => void) | undefined
+    let ephSignalAbortedDuringPrimaryCancel = false
+
+    const isoApp = agent({ name: "iso-prep-agent" })
+      .onRequest("initialize", async () => ({
+        protocolVersion: PROTOCOL_VERSION,
+        agentCapabilities: { loadSession: false },
+      }))
+      .onRequest("session/new", async () => {
+        sessions++
+        return {
+          sessionId: `iso-s${sessions}`,
+          configOptions: [
+            {
+              id: "model",
+              name: "Model",
+              category: "model",
+              type: "select",
+              currentValue: "m1",
+              options: [
+                { value: "m1", name: "M1" },
+                { value: "m2", name: "M2" },
+              ],
+            },
+          ],
+        }
+      })
+      .onRequest("session/set_config_option", async () => {
+        configEntered = true
+        await new Promise<void>((resolve) => {
+          releaseConfig = resolve
+        })
+        return { configOptions: [] }
+      })
+      .onNotification("session/cancel", async ({ params }) => {
+        if (params.sessionId === "iso-s1") {
+          primaryCancelled = true
+          releasePrimary?.()
+        }
+      })
+      .onRequest("session/close", async () => ({}))
+      .onRequest("session/prompt", async ({ client, params: raw }) => {
+        const params = Schema.decodeUnknownSync(
+          Schema.Struct({
+            sessionId: Schema.String,
+            prompt: Schema.Array(Schema.Struct({ text: Schema.optional(Schema.String) })),
+          }),
+        )(raw)
+        if (params.sessionId === "iso-s1") {
+          await new Promise<void>((resolve) => {
+            releasePrimary = resolve
+          })
+          return { stopReason: primaryCancelled ? "cancelled" : "end_turn" }
+        }
+        if (params.sessionId === "iso-s2") {
+          await client.request("fs/read_text_file", { sessionId: "iso-s2", path: join(dir, "eph.txt") })
+          return { stopReason: "end_turn" }
+        }
+        prepPromptCalls++
+        return { stopReason: "end_turn" }
+      })
+
+    const store = new AcpSessionStore({
+      server,
+      defaultCwd: dir,
+      connectClient: async (app) => {
+        const c2a = new TransformStream<Uint8Array, Uint8Array>()
+        const a2c = new TransformStream<Uint8Array, Uint8Array>()
+        void isoApp.connect(ndJsonStream(a2c.writable, c2a.readable))
+        return connectAppWithStream(app, ndJsonStream(c2a.writable, a2c.readable))
+      },
+      onAuthorizeOperation: async (req) => {
+        if (req.action === "read") {
+          ephAuthEntered = true
+          await new Promise<void>((resolve) => {
+            releaseEphAuth = resolve
+          })
+          ephSignalAbortedDuringPrimaryCancel = req.signal?.aborted ?? false
+        }
+      },
+    })
+
+    try {
+      const primaryPromise = store.runPromptTurn({
+        opencodeSessionId: "oc-shared",
+        agent: "build",
+        kind: "primary",
+        modelId: "m1",
+        prompt: [{ role: "user", content: [{ type: "text", text: "primary before update" }] }],
+        onUpdate: () => {},
+      })
+      await waitUntil(() => sessions === 1)
+
+      store.handleInboxEvent({
+        type: "session.inbox.enqueued",
+        sessionID: "oc-shared",
+        inboxID: "steer-shared",
+        itemType: "user",
+        delivery: "steer",
+      })
+
+      const ephPromise = store.runPromptTurn({
+        opencodeSessionId: "oc-shared",
+        agent: "build",
+        kind: "title",
+        modelId: "m1",
+        prompt: [{ role: "user", content: [{ type: "text", text: "ephemeral read" }] }],
+        onUpdate: () => {},
+      })
+      await waitUntil(() => ephAuthEntered)
+      expect(primaryCancelled).toBe(false)
+
+      await store.cancelActiveTurn("oc-shared")
+      const primaryResult = await primaryPromise
+      expect(primaryResult.stopReason).toBe("cancelled")
+      expect(primaryCancelled).toBe(true)
+
+      releaseEphAuth?.()
+      const ephResult = await ephPromise
+      expect(ephResult.stopReason).toBe("end_turn")
+      expect(ephSignalAbortedDuringPrimaryCancel).toBe(false)
+
+      const prepPromise = store.runPromptTurn({
+        opencodeSessionId: "oc-prep",
+        agent: "build",
+        kind: "primary",
+        modelId: "m2",
+        prompt: [{ role: "user", content: [{ type: "text", text: "cancel while preparing" }] }],
+        onUpdate: () => {},
+      })
+      await waitUntil(() => configEntered)
+      await store.cancelActiveTurn("oc-prep")
+      const prepResult = await prepPromise
+      expect(prepResult.stopReason).toBe("cancelled")
+      expect(prepPromptCalls).toBe(0)
+    } finally {
+      releaseConfig?.()
+      releasePrimary?.()
+      releaseEphAuth?.()
+      await store.closeAll()
+    }
   })
 })

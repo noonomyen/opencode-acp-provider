@@ -61,8 +61,21 @@ function readThoughtLevel(
 export type AcpLanguageModelOptions = {
   readonly providerId: string
   readonly modelId: string
-  readonly store: AcpSessionStore
+  readonly directory?: string
+  readonly store?: AcpSessionStore
+  readonly resolveStore?: (generationId: string | undefined, providerId: string) => AcpSessionStore | undefined
+  readonly resolveLatestStore?: (directory: string | undefined, providerId: string) => AcpSessionStore | undefined
   readonly defaultThoughtLevel?: string
+}
+
+function errorStream(error: Error): ReadableStream<LanguageModelV3StreamPart> {
+  return new ReadableStream<LanguageModelV3StreamPart>({
+    start: (controller) => {
+      controller.enqueue({ type: "stream-start", warnings: [] })
+      controller.enqueue({ type: "error", error })
+      controller.close()
+    },
+  })
 }
 
 export class AcpLanguageModel implements LanguageModelV3 {
@@ -157,7 +170,39 @@ export class AcpLanguageModel implements LanguageModelV3 {
     }
   }
 
+  private resolveActiveStore(headers: LanguageModelV3CallOptions["headers"]): AcpSessionStore | Error {
+    const generationId = readHeader(headers, "x-acp-generation")
+    if (this.config.resolveStore && generationId !== undefined) {
+      const routed = this.config.resolveStore(generationId, this.provider)
+      if (!routed) {
+        return new Error(`ACP plugin generation "${generationId}" is no longer active for "${this.provider}"`)
+      }
+      if (routed.isClosed()) {
+        return new Error(`ACP session store for "${this.provider}" is closed`)
+      }
+      return routed
+    }
+    if (this.config.store && !this.config.store.isClosed()) {
+      return this.config.store
+    }
+    if (this.config.resolveLatestStore) {
+      const latest = this.config.resolveLatestStore(this.config.directory, this.provider)
+      if (latest && !latest.isClosed()) {
+        return latest
+      }
+    }
+    if (!this.config.store) {
+      return new Error(`ACP session store is unavailable for "${this.provider}"`)
+    }
+    return new Error(`ACP session store for "${this.provider}" is closed`)
+  }
+
   async doStream(options: LanguageModelV3CallOptions): Promise<LanguageModelV3StreamResult> {
+    const activeStore = this.resolveActiveStore(options.headers)
+    if (activeStore instanceof Error) {
+      return { stream: errorStream(activeStore) }
+    }
+
     const rawSessionId = readHeader(options.headers, "x-opencode-session-id")
     const rawKind = readHeader(options.headers, "x-opencode-kind")
     const opencodeSessionId = rawSessionId ?? `ephemeral-${crypto.randomUUID()}`
@@ -179,8 +224,7 @@ export class AcpLanguageModel implements LanguageModelV3 {
     const mapper = new StreamMapper({
       turnPrefix: crypto.randomUUID().slice(0, 8),
       scopeToolCallIds: true,
-      resolveSubagentMetadata: (childSessionId) =>
-        this.config.store.getSubagentMetadata(opencodeSessionId, childSessionId),
+      resolveSubagentMetadata: (childSessionId) => activeStore.getSubagentMetadata(opencodeSessionId, childSessionId),
     })
     let closed = false
 
@@ -208,7 +252,7 @@ export class AcpLanguageModel implements LanguageModelV3 {
       start: (controller) => {
         enqueueSafe(controller, { type: "stream-start", warnings: [] })
 
-        void this.config.store
+        void activeStore
           .runPromptTurn({
             opencodeSessionId,
             agent,

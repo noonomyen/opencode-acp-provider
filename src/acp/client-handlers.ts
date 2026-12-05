@@ -36,6 +36,7 @@ export type OperationAuthorizeHandler = (input: {
   readonly resources: readonly string[]
   readonly title: string
   readonly rawInput?: unknown
+  readonly signal?: AbortSignal
 }) => Promise<void>
 
 const DEFAULT_OUTPUT_BYTE_LIMIT = 1_048_576
@@ -660,6 +661,7 @@ export function registerClientHandlers(input: {
           resources: [filePath],
           title: `Read ${params.path}`,
           rawInput: { path: params.path },
+          ...(ctx.signal ? { signal: ctx.signal } : {}),
         })
       }
       return {
@@ -686,6 +688,7 @@ export function registerClientHandlers(input: {
           resources: [filePath],
           title: `Write ${params.path}`,
           rawInput: { path: params.path },
+          ...(ctx.signal ? { signal: ctx.signal } : {}),
         })
       }
       await mkdir(dirname(filePath), { recursive: true })
@@ -716,6 +719,7 @@ export function registerClientHandlers(input: {
           resources: [commandText],
           title: `Execute ${params.command}`,
           rawInput: { command: params.command, ...(params.args ? { args: params.args } : {}), cwd },
+          ...(ctx.signal ? { signal: ctx.signal } : {}),
         })
       }
 
