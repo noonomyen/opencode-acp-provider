@@ -42,8 +42,8 @@ Add `opencode-acp-provider` under `plugins` in `opencode.jsonc` (using the insta
 						"name": "Antigravity"
 					},
 					"codex-acp": {
-						"command": "npx",
-						"args": ["-y", "@agentclientprotocol/codex-acp"],
+						"command": "bunx",
+						"args": ["-g", "@agentclientprotocol/codex-acp"],
 						"name": "Codex ACP"
 					}
 				}
@@ -60,7 +60,7 @@ Shorthand entries work too:
 	"servers": {
 		"vibe-acp": "vibe-acp",
 		"agy": ["agy", "acp"],
-		"codex-acp": ["npx", "-y", "@agentclientprotocol/codex-acp"]
+		"codex-acp": ["bunx", "-g", "@agentclientprotocol/codex-acp"]
 	}
 }
 ```
