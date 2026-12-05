@@ -30,7 +30,16 @@ export type PermissionDecision = "allow" | "reject" | "cancelled"
 
 export type PermissionHandler = (request: PermissionRequestInput, signal?: AbortSignal) => Promise<PermissionDecision>
 
+export type OperationAuthorizeHandler = (input: {
+  readonly sessionId: string
+  readonly action: "read" | "edit" | "bash"
+  readonly resources: readonly string[]
+  readonly title: string
+  readonly rawInput?: unknown
+}) => Promise<void>
+
 const DEFAULT_OUTPUT_BYTE_LIMIT = 1_048_576
+const MAX_READ_TEXT_BYTES = 16 * 1024 * 1024
 
 const ReadTextFileParamsSchema = Schema.Struct({
   sessionId: Schema.String,
@@ -53,7 +62,7 @@ const EnvEntrySchema = Schema.Struct({
 const TerminalCreateParamsSchema = Schema.Struct({
   sessionId: Schema.String,
   command: Schema.String,
-  args: Schema.optional(Schema.Array(Schema.String)),
+  args: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
   cwd: Schema.optional(Schema.NullOr(Schema.String)),
   env: Schema.optional(Schema.Array(EnvEntrySchema)),
   outputByteLimit: Schema.optional(Schema.NullOr(Schema.Number)),
@@ -179,19 +188,110 @@ export function resolveContainedPath(input: {
     return resolved
   }
 
-  if (!isInsideRoot(normalizedRoot, resolved)) {
-    throw new RequestError(-32602, `Path "${input.requestedPath}" escapes workspace root "${normalizedRoot}"`)
-  }
-
   const realRoot = existsSync(normalizedRoot)
     ? realpathSync(normalizedRoot)
     : resolveRealWithMissingTail(normalizedRoot)
   const realCandidate = resolveRealWithMissingTail(resolved)
   if (!isInsideRoot(realRoot, realCandidate)) {
-    throw new RequestError(-32602, `Path "${input.requestedPath}" resolves outside workspace root "${realRoot}"`)
+    throw new RequestError(-32602, `Path "${input.requestedPath}" escapes workspace root "${realRoot}"`)
   }
 
   return resolved
+}
+
+async function readContainedTextFile(input: {
+  readonly filePath: string
+  readonly line?: number | null
+  readonly limit?: number | null
+}): Promise<string> {
+  const file = Bun.file(input.filePath)
+  if (input.line == null && input.limit == null) {
+    if (file.size > MAX_READ_TEXT_BYTES) {
+      throw new RequestError(-32602, `File "${input.filePath}" exceeds ${MAX_READ_TEXT_BYTES} byte read limit`)
+    }
+    return file.text()
+  }
+
+  const start = Math.max(0, Math.floor(input.line ?? 1) - 1)
+  const end = input.limit != null ? start + Math.max(0, Math.floor(input.limit)) : undefined
+  if (end !== undefined && end <= start) {
+    return ""
+  }
+
+  const reader = file.stream().getReader()
+  const decoder = new TextDecoder("utf-8", { fatal: false })
+  const selected: string[] = []
+  let outputBytes = 0
+  let lineIndex = 0
+  let currentLine = ""
+  let stoppedEarly = false
+
+  const pushSegment = (text: string) => {
+    let cursor = 0
+    while (cursor < text.length) {
+      const nl = text.indexOf("\n", cursor)
+      if (nl < 0) {
+        if (lineIndex >= start && (end === undefined || lineIndex < end)) {
+          currentLine += text.slice(cursor)
+          if (outputBytes + currentLine.length > MAX_READ_TEXT_BYTES) {
+            throw new RequestError(
+              -32602,
+              `Requested slice of "${input.filePath}" exceeds ${MAX_READ_TEXT_BYTES} bytes`,
+            )
+          }
+        }
+        break
+      }
+      const tail =
+        lineIndex >= start && (end === undefined || lineIndex < end) ? currentLine + text.slice(cursor, nl) : ""
+      currentLine = ""
+      if (lineIndex >= start && (end === undefined || lineIndex < end)) {
+        outputBytes += tail.length + 1
+        if (outputBytes > MAX_READ_TEXT_BYTES) {
+          throw new RequestError(-32602, `Requested slice of "${input.filePath}" exceeds ${MAX_READ_TEXT_BYTES} bytes`)
+        }
+        selected.push(tail)
+      }
+      lineIndex++
+      cursor = nl + 1
+      if (end !== undefined && lineIndex >= end) {
+        stoppedEarly = true
+        return
+      }
+    }
+  }
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      if (!value) continue
+      pushSegment(decoder.decode(value, { stream: true }))
+      if (stoppedEarly) {
+        await reader.cancel().catch(() => {})
+        break
+      }
+    }
+    if (!stoppedEarly) {
+      const rest = decoder.decode()
+      if (rest.length > 0) {
+        pushSegment(rest)
+      }
+      if (!stoppedEarly && lineIndex >= start && (end === undefined || lineIndex < end)) {
+        outputBytes += currentLine.length
+        if (outputBytes > MAX_READ_TEXT_BYTES) {
+          throw new RequestError(-32602, `Requested slice of "${input.filePath}" exceeds ${MAX_READ_TEXT_BYTES} bytes`)
+        }
+        selected.push(currentLine)
+      }
+    }
+    return selected.join("\n")
+  } catch (error) {
+    await reader.cancel().catch(() => {})
+    throw error
+  } finally {
+    reader.releaseLock()
+  }
 }
 
 export function sliceTextLines(input: {
@@ -240,6 +340,7 @@ type TerminalExitStatus = {
 
 type TerminalEntry = {
   readonly id: string
+  readonly sessionId: string | undefined
   readonly proc: ReturnType<typeof Bun.spawn>
   readonly outputByteLimit: number
   chunks: Uint8Array[]
@@ -247,16 +348,34 @@ type TerminalEntry = {
   truncated: boolean
   exitStatus: TerminalExitStatus | undefined
   released: boolean
+  readers: ReadableStreamDefaultReader<Uint8Array>[]
   done: Promise<TerminalExitStatus>
 }
 
 const SHELL_META_PATTERN = /[\s|&;<>()$`\\'"*?[\]{}]/
 
-function buildSpawnCommand(command: string, args: readonly string[] | undefined): [string, ...string[]] {
-  if (args !== undefined && args.length > 0) {
+export function hasProcessExited(proc: ReturnType<typeof Bun.spawn>): boolean {
+  return proc.exitCode !== null || proc.signalCode != null
+}
+
+export function killProcessTree(proc: ReturnType<typeof Bun.spawn>, signal: "SIGTERM" | "SIGKILL"): void {
+  if (hasProcessExited(proc)) return
+  if (process.platform !== "win32" && typeof proc.pid === "number" && proc.pid > 0) {
+    try {
+      process.kill(-proc.pid, signal)
+      return
+    } catch {}
+  }
+  try {
+    proc.kill(signal)
+  } catch {}
+}
+
+function buildSpawnCommand(command: string, args: readonly string[] | null | undefined): [string, ...string[]] {
+  if (args !== undefined && args !== null && args.length > 0) {
     return [command, ...args]
   }
-  if (args === undefined && SHELL_META_PATTERN.test(command)) {
+  if (SHELL_META_PATTERN.test(command)) {
     return ["sh", "-c", command]
   }
   return [command]
@@ -333,6 +452,7 @@ async function pumpReadable(
 ): Promise<void> {
   if (!stream || typeof stream === "number") return
   const reader = stream.getReader()
+  entry.readers.push(reader)
   try {
     while (!entry.released) {
       const { value, done } = await reader.read()
@@ -341,6 +461,10 @@ async function pumpReadable(
     }
   } catch {
   } finally {
+    const idx = entry.readers.indexOf(reader)
+    if (idx >= 0) {
+      entry.readers.splice(idx, 1)
+    }
     reader.releaseLock()
   }
 }
@@ -349,8 +473,9 @@ export class TerminalRegistry {
   private readonly entries = new Map<string, TerminalEntry>()
 
   create(input: {
+    readonly sessionId?: string
     readonly command: string
-    readonly args?: readonly string[]
+    readonly args?: readonly string[] | null
     readonly cwd: string
     readonly env: Record<string, string>
     readonly outputByteLimit?: number | null
@@ -363,6 +488,7 @@ export class TerminalRegistry {
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
+      detached: process.platform !== "win32",
     })
 
     const limit =
@@ -372,6 +498,7 @@ export class TerminalRegistry {
 
     const entry: TerminalEntry = {
       id,
+      sessionId: input.sessionId,
       proc,
       outputByteLimit: limit,
       chunks: [],
@@ -379,6 +506,7 @@ export class TerminalRegistry {
       truncated: false,
       exitStatus: undefined,
       released: false,
+      readers: [],
       done: Promise.resolve({ exitCode: null, signal: null }),
     }
 
@@ -400,12 +528,15 @@ export class TerminalRegistry {
     return id
   }
 
-  output(terminalId: string): {
+  output(
+    terminalId: string,
+    sessionId?: string,
+  ): {
     readonly output: string
     readonly truncated: boolean
     readonly exitStatus?: TerminalExitStatus
   } {
-    const entry = this.require(terminalId)
+    const entry = this.require(terminalId, sessionId)
     return {
       output: decodeChunks(entry.chunks, entry.totalBytes),
       truncated: entry.truncated,
@@ -413,29 +544,36 @@ export class TerminalRegistry {
     }
   }
 
-  async waitForExit(terminalId: string): Promise<TerminalExitStatus> {
-    const entry = this.require(terminalId)
+  async waitForExit(terminalId: string, sessionId?: string): Promise<TerminalExitStatus> {
+    const entry = this.require(terminalId, sessionId)
     return entry.done
   }
 
-  kill(terminalId: string): void {
-    const entry = this.require(terminalId)
+  kill(terminalId: string, sessionId?: string): void {
+    const entry = this.require(terminalId, sessionId)
     if (entry.exitStatus === undefined) {
-      try {
-        entry.proc.kill("SIGTERM")
-      } catch {}
+      killProcessTree(entry.proc, "SIGTERM")
     }
   }
 
-  release(terminalId: string): void {
-    const entry = this.entries.get(terminalId)
+  release(terminalId: string, sessionId?: string): void {
+    const entry = sessionId !== undefined ? this.require(terminalId, sessionId) : this.entries.get(terminalId)
     if (!entry) return
     entry.released = true
     this.entries.delete(terminalId)
+    for (const reader of [...entry.readers]) {
+      void reader.cancel().catch(() => {})
+    }
     if (entry.exitStatus === undefined) {
-      try {
-        entry.proc.kill("SIGKILL")
-      } catch {}
+      killProcessTree(entry.proc, "SIGKILL")
+    }
+  }
+
+  releaseForSession(sessionId: string): void {
+    for (const [id, entry] of [...this.entries.entries()]) {
+      if (entry.sessionId === sessionId) {
+        this.release(id)
+      }
     }
   }
 
@@ -445,9 +583,9 @@ export class TerminalRegistry {
     }
   }
 
-  private require(terminalId: string): TerminalEntry {
+  private require(terminalId: string, sessionId?: string): TerminalEntry {
     const entry = this.entries.get(terminalId)
-    if (!entry) {
+    if (!entry || (sessionId !== undefined && entry.sessionId !== undefined && entry.sessionId !== sessionId)) {
       throw RequestError.invalidParams(undefined, `Unknown or released terminal "${terminalId}"`)
     }
     return entry
@@ -458,6 +596,7 @@ export function registerClientHandlers(input: {
   readonly app: ClientApp
   readonly resolveCwd: (acpSessionId: string) => string
   readonly onPermissionRequest: PermissionHandler
+  readonly onAuthorizeOperation?: OperationAuthorizeHandler
   readonly terminals: TerminalRegistry
   readonly baseEnv: Readonly<Record<string, string | undefined>>
   readonly stripEnv: readonly string[]
@@ -514,10 +653,18 @@ export function registerClientHandlers(input: {
         requestedPath: params.path,
         allowOutsideCwd: input.allowOutsideCwd,
       })
-      const raw = await Bun.file(filePath).text()
+      if (input.onAuthorizeOperation) {
+        await input.onAuthorizeOperation({
+          sessionId: params.sessionId,
+          action: "read",
+          resources: [filePath],
+          title: `Read ${params.path}`,
+          rawInput: { path: params.path },
+        })
+      }
       return {
-        content: sliceTextLines({
-          content: raw,
+        content: await readContainedTextFile({
+          filePath,
           line: params.line,
           limit: params.limit,
         }),
@@ -532,6 +679,15 @@ export function registerClientHandlers(input: {
         requestedPath: params.path,
         allowOutsideCwd: input.allowOutsideCwd,
       })
+      if (input.onAuthorizeOperation) {
+        await input.onAuthorizeOperation({
+          sessionId: params.sessionId,
+          action: "edit",
+          resources: [filePath],
+          title: `Write ${params.path}`,
+          rawInput: { path: params.path },
+        })
+      }
       await mkdir(dirname(filePath), { recursive: true })
       await Bun.write(filePath, params.content)
       return {}
@@ -551,12 +707,25 @@ export function registerClientHandlers(input: {
             })
           : rootCwd
 
+      if (input.onAuthorizeOperation) {
+        const commandText =
+          params.args && params.args.length > 0 ? `${params.command} ${params.args.join(" ")}` : params.command
+        await input.onAuthorizeOperation({
+          sessionId: params.sessionId,
+          action: "bash",
+          resources: [commandText],
+          title: `Execute ${params.command}`,
+          rawInput: { command: params.command, ...(params.args ? { args: params.args } : {}), cwd },
+        })
+      }
+
       const extraEnv: Record<string, string> = { ...input.serverEnv }
       for (const entry of params.env ?? []) {
         extraEnv[entry.name] = entry.value
       }
 
       const terminalId = input.terminals.create({
+        sessionId: params.sessionId,
         command: params.command,
         args: params.args,
         cwd,
@@ -572,23 +741,23 @@ export function registerClientHandlers(input: {
 
     input.app.onRequest("terminal/output", async (ctx) => {
       const params = decodeTerminalId(ctx.params)
-      return input.terminals.output(params.terminalId)
+      return input.terminals.output(params.terminalId, params.sessionId)
     })
 
     input.app.onRequest("terminal/wait_for_exit", async (ctx) => {
       const params = decodeTerminalId(ctx.params)
-      return input.terminals.waitForExit(params.terminalId)
+      return input.terminals.waitForExit(params.terminalId, params.sessionId)
     })
 
     input.app.onRequest("terminal/kill", async (ctx) => {
       const params = decodeTerminalId(ctx.params)
-      input.terminals.kill(params.terminalId)
+      input.terminals.kill(params.terminalId, params.sessionId)
       return {}
     })
 
     input.app.onRequest("terminal/release", async (ctx) => {
       const params = decodeTerminalId(ctx.params)
-      input.terminals.release(params.terminalId)
+      input.terminals.release(params.terminalId, params.sessionId)
       return {}
     })
   }

@@ -8,7 +8,15 @@ import {
 } from "@agentclientprotocol/sdk"
 import { Schema } from "effect"
 import type { AcpServerConfig } from "../config"
-import { buildChildEnv, registerClientHandlers, TerminalRegistry, type PermissionHandler } from "./client-handlers"
+import {
+  buildChildEnv,
+  hasProcessExited,
+  killProcessTree,
+  registerClientHandlers,
+  TerminalRegistry,
+  type OperationAuthorizeHandler,
+  type PermissionHandler,
+} from "./client-handlers"
 
 export type AgentCapabilities = {
   readonly loadSession: boolean
@@ -71,6 +79,7 @@ export type AcpProcessConnection = {
   readonly isAlive: () => boolean
   readonly drainStderrTail: () => Promise<string>
   readonly drainUpdates: (sessionId: string) => Promise<void>
+  readonly releaseSessionTerminals: (sessionId: string) => void
   readonly close: () => Promise<void>
 }
 
@@ -119,7 +128,7 @@ export function createSubprocessStream(proc: ReturnType<typeof Bun.spawn>): Stre
 
   let ended = false
   const endStdin = () => {
-    if (ended || proc.exitCode !== null) return
+    if (ended || hasProcessExited(proc)) return
     ended = true
     try {
       stdin.end()
@@ -127,9 +136,12 @@ export function createSubprocessStream(proc: ReturnType<typeof Bun.spawn>): Stre
   }
 
   const writable = new WritableStream<Uint8Array>({
-    write(chunk) {
-      if (ended || proc.exitCode !== null) return
-      stdin.write(chunk)
+    async write(chunk) {
+      if (ended || hasProcessExited(proc)) {
+        throw new Error("ACP subprocess stdin is closed")
+      }
+      await stdin.write(chunk)
+      await stdin.flush()
     },
     close() {
       endStdin()
@@ -182,11 +194,8 @@ export function connectAppWithStream(app: ClientApp, stream: Stream): Promise<Cl
 }
 
 async function terminateProcess(proc: ReturnType<typeof Bun.spawn>): Promise<void> {
-  try {
-    proc.kill("SIGTERM")
-  } catch {
-    return
-  }
+  if (hasProcessExited(proc)) return
+  killProcessTree(proc, "SIGTERM")
 
   let graceTimer: ReturnType<typeof setTimeout> | undefined
   const exited = await Promise.race([
@@ -208,9 +217,7 @@ async function terminateProcess(proc: ReturnType<typeof Bun.spawn>): Promise<voi
   }
 
   if (!exited) {
-    try {
-      proc.kill("SIGKILL")
-    } catch {}
+    killProcessTree(proc, "SIGKILL")
     await proc.exited.catch(() => {})
   }
 }
@@ -221,6 +228,7 @@ export async function startAcpProcess(input: {
   readonly resolveCwd: (acpSessionId: string) => string
   readonly resolveQueueKey?: (sessionId: string, update: unknown) => string
   readonly onPermissionRequest: PermissionHandler
+  readonly onAuthorizeOperation?: OperationAuthorizeHandler
   readonly onSessionUpdate: (sessionId: string, update: unknown) => Promise<void> | void
   readonly onDisconnect?: () => void
   readonly baseEnv?: Readonly<Record<string, string | undefined>>
@@ -307,6 +315,7 @@ export async function startAcpProcess(input: {
     app,
     resolveCwd: input.resolveCwd,
     onPermissionRequest: input.onPermissionRequest,
+    ...(input.onAuthorizeOperation ? { onAuthorizeOperation: input.onAuthorizeOperation } : {}),
     terminals,
     baseEnv,
     stripEnv: input.server.stripEnv,
@@ -364,6 +373,7 @@ export async function startAcpProcess(input: {
         stdin: "pipe",
         stdout: "pipe",
         stderr: "pipe",
+        detached: process.platform !== "win32",
       })
       stderrDone = collectStderrTail(proc.stderr, (tail) => {
         stderrTail = tail
@@ -409,11 +419,14 @@ export async function startAcpProcess(input: {
       context: connection.context,
       agentCapabilities,
       authMethods: init.authMethods ?? [],
-      isAlive: () => alive && (!proc || proc.exitCode === null),
+      isAlive: () => alive && (!proc || !hasProcessExited(proc)),
       drainStderrTail,
       drainUpdates: async (sessionId: string) => {
         const queueKey = input.resolveQueueKey ? input.resolveQueueKey(sessionId, undefined) : sessionId
         await (updateQueues.get(queueKey) ?? Promise.resolve())
+      },
+      releaseSessionTerminals: (sessionId: string) => {
+        terminals.releaseForSession(sessionId)
       },
       close,
     }

@@ -129,6 +129,24 @@ describe("resolveContainedPath", () => {
       }),
     ).toThrow(RequestError)
   })
+
+  test("resolves canonical realpath when workspace root itself is a symlink", async () => {
+    const base = await mkdtemp(join(tmpdir(), "acp-sym-root-"))
+    tempDirs.push(base)
+    const realRoot = join(base, "real-ws")
+    const linkRoot = join(base, "link-ws")
+    await mkdir(join(realRoot, "src"), { recursive: true })
+    await Bun.write(join(realRoot, "src/main.ts"), "export const x = 1\n")
+    await symlink(realRoot, linkRoot)
+
+    expect(
+      resolveContainedPath({
+        rootCwd: linkRoot,
+        requestedPath: join(realRoot, "src/main.ts"),
+        allowOutsideCwd: false,
+      }),
+    ).toBe(resolve(realRoot, "src/main.ts"))
+  })
 })
 
 describe("sliceTextLines", () => {
@@ -324,5 +342,43 @@ describe("TerminalRegistry", () => {
 
     registry.releaseAll()
     expect(() => registry.kill(id)).toThrow()
+  })
+
+  test("wraps shell commands when args is empty and scopes releaseForSession", async () => {
+    const registry = new TerminalRegistry()
+    registries.push(registry)
+
+    const shellId = registry.create({
+      sessionId: "sess-a",
+      command: "echo hi && echo ok",
+      args: [],
+      cwd: tmpdir(),
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    })
+    const shellStatus = await registry.waitForExit(shellId)
+    expect(shellStatus.exitCode).toBe(0)
+    expect(registry.output(shellId, "sess-a").output.trim()).toBe("hi\nok")
+    expect(() => registry.output(shellId, "sess-b")).toThrow(RequestError)
+
+    const sleepA = registry.create({
+      sessionId: "sess-a",
+      command: "sleep",
+      args: ["30"],
+      cwd: tmpdir(),
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    })
+    const sleepB = registry.create({
+      sessionId: "sess-b",
+      command: "echo alive",
+      args: [],
+      cwd: tmpdir(),
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    })
+
+    registry.releaseForSession("sess-a")
+    expect(() => registry.output(sleepA)).toThrow(RequestError)
+    const bStatus = await registry.waitForExit(sleepB)
+    expect(bStatus.exitCode).toBe(0)
+    expect(registry.output(sleepB).output.trim()).toBe("alive")
   })
 })
