@@ -3,7 +3,12 @@ import type { LanguageModelV3FilePart, LanguageModelV3Message, LanguageModelV3Pr
 import { Schema } from "effect"
 import type { AcpServerConfig, ModelConfig } from "../config"
 import type { SubagentDisplayMetadata, UsageSnapshot } from "../aisdk/stream-mapper"
-import { resolveContainedPath, type PermissionDecision, type PermissionRequestInput } from "./client-handlers"
+import {
+  resolveContainedPath,
+  type OperationAuthorizeHandler,
+  type PermissionDecision,
+  type PermissionRequestInput,
+} from "./client-handlers"
 import { startAcpProcess, type AcpProcessConnection, type AgentCapabilities, type ConnectClientApp } from "./process"
 
 export type AcpContentBlock =
@@ -46,6 +51,19 @@ export type PromptTurnResult = {
 export type SessionIdCache = {
   readonly get: (opencodeSessionId: string) => Promise<string | undefined>
   readonly set: (opencodeSessionId: string, acpSessionId: string) => Promise<void>
+  readonly delete: (opencodeSessionId: string) => Promise<void>
+}
+
+export type PersistedSessionState = {
+  readonly acpSessionId: string
+  readonly sentPromptCount: number
+  readonly sentMessageCount: number
+  readonly lastUserFingerprint?: string
+}
+
+export type SessionStateCache = {
+  readonly get: (opencodeSessionId: string) => Promise<PersistedSessionState | undefined>
+  readonly set: (opencodeSessionId: string, state: PersistedSessionState) => Promise<void>
   readonly delete: (opencodeSessionId: string) => Promise<void>
 }
 
@@ -163,6 +181,11 @@ type InternalSessionContext = SessionContextInfo & {
   readonly blockedCwdReason?: string
 }
 
+type EphemeralListenerEntry = {
+  readonly onUpdate: (update: unknown, sourceSessionId?: string) => void
+  modelId?: string
+}
+
 type PrimarySessionState =
   | {
       readonly kind: "idle"
@@ -172,6 +195,7 @@ type PrimarySessionState =
       readonly lastUserFingerprint?: string
       readonly currentModelId?: string
       readonly currentThoughtLevel?: string
+      readonly defaultThoughtLevel?: string
       readonly configOptions: readonly DecodedConfigOption[]
       readonly legacyModels: readonly ModelConfig[]
       readonly usesLegacyModelMethod: boolean
@@ -185,9 +209,11 @@ type PrimarySessionState =
       readonly lastUserFingerprint?: string
       readonly currentModelId?: string
       readonly currentThoughtLevel?: string
+      readonly defaultThoughtLevel?: string
       readonly configOptions: readonly DecodedConfigOption[]
       readonly legacyModels: readonly ModelConfig[]
       readonly usesLegacyModelMethod: boolean
+      readonly pendingModelSelection?: boolean
     }
   | {
       readonly kind: "prompting"
@@ -199,21 +225,45 @@ type PrimarySessionState =
       readonly currentModelId?: string
       readonly requestedModelId?: string
       readonly currentThoughtLevel?: string
+      readonly defaultThoughtLevel?: string
       readonly configOptions: readonly DecodedConfigOption[]
       readonly legacyModels: readonly ModelConfig[]
       readonly usesLegacyModelMethod: boolean
       readonly onUpdate: (update: unknown, sourceSessionId?: string) => void
     }
 
+type OpenedPrimarySession = {
+  readonly acpSessionId: string
+  readonly createdNew: boolean
+  readonly sentPromptCount: number
+  readonly sentMessageCount?: number
+  readonly lastUserFingerprint?: string
+  readonly currentModelId?: string
+  readonly currentThoughtLevel?: string
+  readonly defaultThoughtLevel?: string
+  readonly configOptions: readonly DecodedConfigOption[]
+  readonly legacyModels: readonly ModelConfig[]
+  readonly usesLegacyModelMethod: boolean
+  readonly discoveredModels: readonly ModelConfig[]
+  readonly observedContextSize?: number
+}
+
 const DEFAULT_DISCOVERY_TIMEOUT_MS = 15_000
 const DEFAULT_CANCEL_GRACE_MS = 5_000
 const EPHEMERAL_CLOSE_TIMEOUT_MS = 500
+const MAX_PENDING_OBSERVED_SIZES = 64
 
 class CancelTimeoutError extends Error {
   constructor(message: string) {
     super(message)
     this.name = "CancelTimeoutError"
   }
+}
+
+function parsePositiveIntSize(rawSize: number | null | undefined): number | undefined {
+  if (rawSize == null || !Number.isFinite(rawSize) || rawSize <= 0) return undefined
+  const normalized = Math.floor(rawSize)
+  return normalized > 0 ? normalized : undefined
 }
 
 function getConfigOptionId(option: DecodedConfigOption): string | undefined {
@@ -549,9 +599,15 @@ function convertMessageToBlocks(
       if (part.type === "text" && part.text.length > 0) {
         chunks.push(part.text)
       } else if (part.type === "tool-call") {
-        chunks.push(`[Tool Call: ${part.toolName}]`)
+        const serializedInput = part.input !== undefined ? JSON.stringify(part.input) : "{}"
+        chunks.push(`[Tool Call (${part.toolName}): ${serializedInput}]`)
       } else if (part.type === "tool-result") {
-        chunks.push(`[Tool Result: ${part.toolName}]`)
+        const serializedOutput = part.output !== undefined ? JSON.stringify(part.output) : ""
+        chunks.push(
+          serializedOutput.length > 0
+            ? `[Tool Result (${part.toolName}): ${serializedOutput}]`
+            : `[Tool Result (${part.toolName})]`,
+        )
       }
     }
     return chunks.length > 0 ? [{ type: "text", text: `[Previous Assistant Turn]\n${chunks.join("\n")}` }] : []
@@ -564,6 +620,15 @@ function convertMessageToBlocks(
     }
   }
   return toolChunks.length > 0 ? [{ type: "text", text: toolChunks.join("\n") }] : []
+}
+
+function prependUserTurnHeader(blocks: AcpContentBlock[]): AcpContentBlock[] {
+  if (blocks.length === 0) return blocks
+  const first = blocks[0]
+  if (first?.type === "text") {
+    return [{ type: "text", text: `[User]\n${first.text}` }, ...blocks.slice(1)]
+  }
+  return [{ type: "text", text: "[User]" }, ...blocks]
 }
 
 function countUserMessages(prompt: LanguageModelV3Prompt): number {
@@ -616,8 +681,17 @@ export function buildPromptBlocks(input: {
   const forwardSystemPrompt = input.forwardSystemPrompt ?? false
 
   if (input.sentPromptCount === 0 || input.sentPromptCount > totalUserMessages) {
+    let seenAssistantTurn = false
     for (const msg of input.prompt) {
-      blocks.push(...convertMessageToBlocks(msg, input.capabilities, forwardSystemPrompt))
+      const converted = convertMessageToBlocks(msg, input.capabilities, forwardSystemPrompt)
+      if (msg.role === "assistant" && converted.length > 0) {
+        seenAssistantTurn = true
+      }
+      if (msg.role === "user" && seenAssistantTurn) {
+        blocks.push(...prependUserTurnHeader(converted))
+      } else {
+        blocks.push(...converted)
+      }
     }
     return { blocks, totalUserMessages, replayed: true }
   }
@@ -637,10 +711,23 @@ export function buildPromptBlocks(input: {
   const startMsgIndex = userIndices[input.sentPromptCount] ?? input.prompt.length
   const startIdx =
     input.sentMessageCount !== undefined ? Math.min(input.sentMessageCount, startMsgIndex) : startMsgIndex
+  let seenCrossProviderAssistant = false
   for (let i = startIdx; i < input.prompt.length; i++) {
     const msg = input.prompt[i]
-    if (msg && (msg.role === "user" || msg.role === "tool" || (forwardSystemPrompt && msg.role === "system"))) {
-      blocks.push(...convertMessageToBlocks(msg, input.capabilities, forwardSystemPrompt))
+    if (!msg) continue
+    if (msg.role === "user" || msg.role === "tool" || (forwardSystemPrompt && msg.role === "system")) {
+      const converted = convertMessageToBlocks(msg, input.capabilities, forwardSystemPrompt)
+      if (msg.role === "user" && seenCrossProviderAssistant) {
+        blocks.push(...prependUserTurnHeader(converted))
+      } else {
+        blocks.push(...converted)
+      }
+    } else if (i > startMsgIndex && msg.role === "assistant") {
+      const converted = convertMessageToBlocks(msg, input.capabilities, forwardSystemPrompt)
+      if (converted.length > 0) {
+        seenCrossProviderAssistant = true
+        blocks.push(...converted)
+      }
     }
   }
 
@@ -759,13 +846,17 @@ function resolveSessionSelectionState(input: {
 
 export class AcpSessionStore {
   private readonly primarySessions = new Map<string, PrimarySessionState>()
-  private readonly ephemeralListeners = new Map<string, (update: unknown, sourceSessionId?: string) => void>()
+  private readonly suspendedSessionStates = new Map<string, Extract<PrimarySessionState, { readonly kind: "idle" }>>()
+  private readonly ephemeralListeners = new Map<string, EphemeralListenerEntry>()
   private readonly acpContexts = new Map<string, InternalSessionContext>()
   private readonly childToParentSession = new Map<string, string>()
   private readonly subagentMetadata = new Map<string, Map<string, SubagentDisplayMetadata>>()
   private readonly knownContextLimits = new Map<string, number>()
+  private readonly pendingObservedSizes = new Map<string, number>()
+  private readonly pendingOpenedConfigs = new Map<string, readonly DecodedConfigOption[]>()
   private readonly sessionQueues = new Map<string, Promise<void>>()
   private readonly idleTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private connectionIdleTimer: ReturnType<typeof setTimeout> | undefined
   private readonly storeAbort = new AbortController()
   private lifecycleQueue: Promise<void> = Promise.resolve()
   private modelsReportChain: Promise<void> = Promise.resolve()
@@ -774,6 +865,7 @@ export class AcpSessionStore {
   private connection: AcpProcessConnection | undefined
   private connectPromise: Promise<AcpProcessConnection> | undefined
   private lastDiscoveredModels: ModelConfig[] = []
+  private syncedLiveModels = false
   private closed = false
 
   constructor(
@@ -784,12 +876,20 @@ export class AcpSessionStore {
       readonly onPermissionRequest?: (
         request: PermissionRequestInput,
         context: SessionContextInfo | undefined,
+        signal?: AbortSignal,
       ) => Promise<PermissionDecision>
-      readonly onModelsDiscovered?: (models: readonly ModelConfig[]) => Promise<void> | void
+      readonly onAuthorizeOperation?: (
+        request: Parameters<OperationAuthorizeHandler>[0],
+        context: SessionContextInfo | undefined,
+      ) => Promise<void>
+      readonly onModelsDiscovered?:
+        | ((models: readonly ModelConfig[]) => Promise<readonly ModelConfig[] | undefined>)
+        | ((models: readonly ModelConfig[]) => Promise<void> | void)
       readonly onAuthStateChange?: (status: AuthStatusUpdate) => Promise<void> | void
       readonly onSessionSuspended?: (opencodeSessionId: string) => void
       readonly onSessionRetired?: (opencodeSessionId: string) => void
       readonly sessionIdCache?: SessionIdCache
+      readonly sessionStateCache?: SessionStateCache
       readonly baseEnv?: Readonly<Record<string, string | undefined>>
       readonly connectClient?: ConnectClientApp
       readonly discoveryTimeoutMs?: number
@@ -806,21 +906,31 @@ export class AcpSessionStore {
     }
   }
 
+  hasSyncedLiveModels(): boolean {
+    return this.syncedLiveModels
+  }
+
   getSubagentMetadata(opencodeSessionId: string, childSessionId: string): SubagentDisplayMetadata | undefined {
     return this.subagentMetadata.get(opencodeSessionId)?.get(childSessionId)
   }
 
-  async discoverModels(): Promise<readonly ModelConfig[]> {
+  async discoverModels(options?: {
+    readonly force?: boolean
+    readonly keepWarm?: boolean
+  }): Promise<readonly ModelConfig[]> {
     if (this.closed) {
       throw new Error(`ACP session store for "${this.deps.server.id}" is closed`)
     }
-    if (this.connection?.isAlive() && this.lastDiscoveredModels.length > 0) {
+    const force = options?.force === true
+    const keepWarm = options?.keepWarm === true
+    if (!force && this.syncedLiveModels && (!keepWarm || this.connection?.isAlive())) {
       return [...this.lastDiscoveredModels]
     }
-    if (this.discoveryInFlight) {
+    if (!force && !keepWarm && this.discoveryInFlight) {
       return this.discoveryInFlight
     }
-    const run = this.enqueueLifecycle(() => this.runModelDiscovery()).finally(() => {
+    this.clearConnectionIdleTimer()
+    const run = this.enqueueLifecycle(() => this.runModelDiscovery({ force, keepWarm })).finally(() => {
       if (this.discoveryInFlight === run) {
         this.discoveryInFlight = undefined
       }
@@ -835,6 +945,7 @@ export class AcpSessionStore {
     }
 
     this.clearIdleTimer(input.opencodeSessionId)
+    this.clearConnectionIdleTimer()
 
     if (input.kind !== "primary") {
       return this.executeEphemeralTurn(input)
@@ -859,12 +970,15 @@ export class AcpSessionStore {
   async suspendIdle(opencodeSessionId: string): Promise<void> {
     this.clearIdleTimer(opencodeSessionId)
     const active = this.primarySessions.get(opencodeSessionId)
-    if (!active || active.kind === "prompting") return
+    if (active?.kind === "prompting") return
     await this.enqueueForSession(opencodeSessionId, async () => {
       const state = this.primarySessions.get(opencodeSessionId)
       if (!state || state.kind === "prompting") return
       if (state.kind === "ready") {
+        this.suspendedSessionStates.set(opencodeSessionId, this.toIdleState(state))
         this.releaseAcpSession(state.acpSessionId)
+      } else if (state.kind === "idle") {
+        this.suspendedSessionStates.set(opencodeSessionId, state)
       }
       this.primarySessions.delete(opencodeSessionId)
       this.deps.onSessionSuspended?.(opencodeSessionId)
@@ -901,8 +1015,10 @@ export class AcpSessionStore {
         }
         this.primarySessions.delete(opencodeSessionId)
       }
+      this.suspendedSessionStates.delete(opencodeSessionId)
       this.subagentMetadata.delete(opencodeSessionId)
       await this.deps.sessionIdCache?.delete(opencodeSessionId)
+      await this.deps.sessionStateCache?.delete(opencodeSessionId)
       this.deps.onSessionRetired?.(opencodeSessionId)
       await this.enqueueLifecycle(async () => {
         if (!this.hasActivePrimarySessions() && this.activeEphemeralTurns === 0) {
@@ -915,6 +1031,7 @@ export class AcpSessionStore {
   async closeAll(): Promise<void> {
     this.closed = true
     this.storeAbort.abort()
+    this.clearConnectionIdleTimer()
     for (const timer of this.idleTimers.values()) {
       clearTimeout(timer)
     }
@@ -928,6 +1045,7 @@ export class AcpSessionStore {
       retiredIds.push(sessionId)
     }
     this.primarySessions.clear()
+    this.suspendedSessionStates.clear()
     for (const sessionId of retiredIds) {
       this.deps.onSessionRetired?.(sessionId)
     }
@@ -936,12 +1054,42 @@ export class AcpSessionStore {
     this.acpContexts.clear()
     this.childToParentSession.clear()
     this.subagentMetadata.clear()
+    this.pendingObservedSizes.clear()
+    this.pendingOpenedConfigs.clear()
     await this.closeConnection()
+  }
+
+  private toIdleState(
+    state: Extract<PrimarySessionState, { readonly kind: "ready" | "prompting" }>,
+  ): Extract<PrimarySessionState, { readonly kind: "idle" }> {
+    return {
+      kind: "idle",
+      lastKnownAcpSessionId: state.acpSessionId,
+      sentPromptCount: state.sentPromptCount,
+      sentMessageCount: state.sentMessageCount,
+      ...(state.lastUserFingerprint !== undefined ? { lastUserFingerprint: state.lastUserFingerprint } : {}),
+      currentModelId: state.currentModelId,
+      currentThoughtLevel: state.currentThoughtLevel,
+      ...(state.defaultThoughtLevel !== undefined ? { defaultThoughtLevel: state.defaultThoughtLevel } : {}),
+      configOptions: state.configOptions,
+      legacyModels: state.legacyModels,
+      usesLegacyModelMethod: state.usesLegacyModelMethod,
+    }
   }
 
   private hasActivePrimarySessions(): boolean {
     for (const state of this.primarySessions.values()) {
       if (state.kind === "ready" || state.kind === "prompting") {
+        return true
+      }
+    }
+    return false
+  }
+
+  private hasInFlightTurns(): boolean {
+    if (this.activeEphemeralTurns > 0) return true
+    for (const state of this.primarySessions.values()) {
+      if (state.kind === "prompting" || (state.kind === "ready" && state.pendingModelSelection)) {
         return true
       }
     }
@@ -954,6 +1102,44 @@ export class AcpSessionStore {
       clearTimeout(existing)
       this.idleTimers.delete(opencodeSessionId)
     }
+  }
+
+  private clearConnectionIdleTimer(): void {
+    if (this.connectionIdleTimer !== undefined) {
+      clearTimeout(this.connectionIdleTimer)
+      this.connectionIdleTimer = undefined
+    }
+  }
+
+  private armConnectionIdleTimer(): void {
+    if (this.closed || this.hasInFlightTurns() || !this.connection?.isAlive()) return
+    this.clearConnectionIdleTimer()
+    const timer = setTimeout(() => {
+      this.connectionIdleTimer = undefined
+      void this.suspendConnectionWhenIdle().catch(() => {})
+    }, this.deps.server.idleTimeoutMs)
+    if (typeof timer === "object" && timer !== null && "unref" in timer && typeof timer.unref === "function") {
+      timer.unref()
+    }
+    this.connectionIdleTimer = timer
+  }
+
+  private async suspendConnectionWhenIdle(): Promise<void> {
+    if (this.closed || this.hasInFlightTurns()) return
+    const readySessionIds: string[] = []
+    for (const [id, state] of this.primarySessions.entries()) {
+      if (state.kind === "ready" && !state.pendingModelSelection) {
+        readySessionIds.push(id)
+      }
+    }
+    for (const id of readySessionIds) {
+      await this.suspendIdle(id)
+    }
+    await this.enqueueLifecycle(async () => {
+      if (!this.hasInFlightTurns() && !this.hasActivePrimarySessions()) {
+        await this.closeConnection()
+      }
+    })
   }
 
   private enqueueLifecycle<T>(task: () => Promise<T>): Promise<T> {
@@ -1016,15 +1202,27 @@ export class AcpSessionStore {
         }
         return this.resolveRootSessionId(acpSessionId)
       },
-      onPermissionRequest: async (request) => {
+      onPermissionRequest: async (request, signal) => {
         if (!this.deps.onPermissionRequest) return "reject"
         const rootId = this.resolveRootSessionId(request.sessionId)
         const rawCtx = this.acpContexts.get(request.sessionId) ?? this.acpContexts.get(rootId)
         const ctxInfo: SessionContextInfo | undefined = rawCtx
           ? { sessionId: rawCtx.sessionId, agent: rawCtx.agent, cwd: rawCtx.cwd }
           : undefined
-        return this.deps.onPermissionRequest(request, ctxInfo)
+        return this.deps.onPermissionRequest(request, ctxInfo, signal)
       },
+      ...(this.deps.onAuthorizeOperation
+        ? {
+            onAuthorizeOperation: async (request) => {
+              const rootId = this.resolveRootSessionId(request.sessionId)
+              const rawCtx = this.acpContexts.get(request.sessionId) ?? this.acpContexts.get(rootId)
+              const ctxInfo: SessionContextInfo | undefined = rawCtx
+                ? { sessionId: rawCtx.sessionId, agent: rawCtx.agent, cwd: rawCtx.cwd }
+                : undefined
+              await this.deps.onAuthorizeOperation?.(request, ctxInfo)
+            },
+          }
+        : {}),
       onSessionUpdate: async (acpSessionId, update) => {
         await this.routeSessionUpdate(acpSessionId, update)
       },
@@ -1045,29 +1243,22 @@ export class AcpSessionStore {
 
   private handleProcessDisconnect(): void {
     this.connection = undefined
+    this.clearConnectionIdleTimer()
     for (const [opencodeId, state] of this.primarySessions.entries()) {
       if (state.kind === "ready" || state.kind === "prompting") {
         this.releaseAcpSession(state.acpSessionId)
-        this.primarySessions.set(opencodeId, {
-          kind: "idle",
-          lastKnownAcpSessionId: state.acpSessionId,
-          sentPromptCount: state.sentPromptCount,
-          sentMessageCount: state.sentMessageCount,
-          ...(state.lastUserFingerprint !== undefined ? { lastUserFingerprint: state.lastUserFingerprint } : {}),
-          currentModelId: state.currentModelId,
-          currentThoughtLevel: state.currentThoughtLevel,
-          configOptions: state.configOptions,
-          legacyModels: state.legacyModels,
-          usesLegacyModelMethod: state.usesLegacyModelMethod,
-        })
+        this.primarySessions.set(opencodeId, this.toIdleState(state))
       }
     }
   }
 
   private async closeConnection(): Promise<void> {
+    this.clearConnectionIdleTimer()
     const pending = this.connectPromise
     const conn = this.connection
     this.connection = undefined
+    this.pendingObservedSizes.clear()
+    this.pendingOpenedConfigs.clear()
     if (pending) {
       const resolved = await pending.catch(() => undefined)
       if (resolved) {
@@ -1079,11 +1270,14 @@ export class AcpSessionStore {
     }
   }
 
-  private async runModelDiscovery(): Promise<readonly ModelConfig[]> {
+  private async runModelDiscovery(options: {
+    readonly force: boolean
+    readonly keepWarm: boolean
+  }): Promise<readonly ModelConfig[]> {
     if (this.closed) {
       throw new Error(`ACP session store for "${this.deps.server.id}" is closed`)
     }
-    if (this.connection?.isAlive() && this.lastDiscoveredModels.length > 0) {
+    if (!options.force && this.syncedLiveModels && (!options.keepWarm || this.connection?.isAlive())) {
       return [...this.lastDiscoveredModels]
     }
 
@@ -1120,22 +1314,29 @@ export class AcpSessionStore {
       const cwd = this.deps.server.cwd ?? this.deps.defaultCwd
       const rawNew = await Promise.race([conn.context.request("session/new", { cwd, mcpServers: [] }), abortPromise])
       const created = decodeNewOrLoadSessionResponse(rawNew)
+      if (created.sessionId) {
+        await Promise.race([conn.drainUpdates(created.sessionId), abortPromise])
+      }
+      const pendingSize = this.takePendingObservedSize(created.sessionId)
+      const drainedConfigs = this.takePendingOpenedConfigs(created.sessionId)
       const selection = resolveSessionSelectionState({
-        configOptions: created.configOptions ?? [],
+        configOptions: drainedConfigs ?? created.configOptions ?? [],
         models: created.models,
         preferredModelConfigId: this.deps.server.modelConfigOptionId,
       })
       await this.deps.onAuthStateChange?.(undefined)
-      if (selection.discoveredModels.length > 0) {
-        await this.reportDiscoveredModels(selection.discoveredModels)
-      }
+      await this.reportDiscoveredModels(selection.discoveredModels, {
+        ...(selection.currentModelId !== undefined ? { modelId: selection.currentModelId } : {}),
+        ...(pendingSize !== undefined ? { size: pendingSize } : {}),
+      })
+      this.syncedLiveModels = true
       if (created.sessionId) {
         await Promise.race([
           conn.context.request("session/close", { sessionId: created.sessionId }).catch(() => {}),
           abortPromise,
         ]).catch(() => {})
       }
-      return selection.discoveredModels
+      return this.lastDiscoveredModels.length > 0 ? [...this.lastDiscoveredModels] : selection.discoveredModels
     } catch (error) {
       const authMessage = isAuthRequiredError(error)
       if (authMessage !== undefined) {
@@ -1148,7 +1349,11 @@ export class AcpSessionStore {
         combinedSignal.removeEventListener("abort", rejectListener)
       }
       if (!this.hasActivePrimarySessions() && this.activeEphemeralTurns === 0) {
-        await this.closeConnection()
+        if (options.keepWarm && this.connection?.isAlive() && !this.closed) {
+          this.armConnectionIdleTimer()
+        } else {
+          await this.closeConnection()
+        }
       }
     }
   }
@@ -1181,6 +1386,9 @@ export class AcpSessionStore {
 
   private releaseAcpSession(acpSessionId: string): void {
     this.acpContexts.delete(acpSessionId)
+    this.pendingObservedSizes.delete(acpSessionId)
+    this.pendingOpenedConfigs.delete(acpSessionId)
+    this.connection?.releaseSessionTerminals(acpSessionId)
     const descendants: string[] = []
     for (const childId of this.childToParentSession.keys()) {
       if (this.isSessionDescendant(childId, acpSessionId)) {
@@ -1190,6 +1398,7 @@ export class AcpSessionStore {
     for (const childId of descendants) {
       this.childToParentSession.delete(childId)
       this.acpContexts.delete(childId)
+      this.connection?.releaseSessionTerminals(childId)
     }
   }
 
@@ -1309,40 +1518,91 @@ export class AcpSessionStore {
     return run
   }
 
+  private recordPendingObservedSize(acpSessionId: string, rawSize: number | null | undefined): void {
+    const observedSize = parsePositiveIntSize(rawSize)
+    if (observedSize === undefined) return
+    if (!this.pendingObservedSizes.has(acpSessionId) && this.pendingObservedSizes.size >= MAX_PENDING_OBSERVED_SIZES) {
+      const oldestKey = this.pendingObservedSizes.keys().next().value
+      if (oldestKey !== undefined) {
+        this.pendingObservedSizes.delete(oldestKey)
+      }
+    }
+    this.pendingObservedSizes.set(acpSessionId, observedSize)
+  }
+
+  private takePendingObservedSize(acpSessionId: string | undefined): number | undefined {
+    if (!acpSessionId) return undefined
+    const size = this.pendingObservedSizes.get(acpSessionId)
+    this.pendingObservedSizes.delete(acpSessionId)
+    return size
+  }
+
+  private recordPendingOpenedConfigs(acpSessionId: string, options: readonly DecodedConfigOption[]): void {
+    if (!this.pendingOpenedConfigs.has(acpSessionId) && this.pendingOpenedConfigs.size >= MAX_PENDING_OBSERVED_SIZES) {
+      const oldestKey = this.pendingOpenedConfigs.keys().next().value
+      if (oldestKey !== undefined) {
+        this.pendingOpenedConfigs.delete(oldestKey)
+      }
+    }
+    this.pendingOpenedConfigs.set(acpSessionId, options)
+  }
+
+  private takePendingOpenedConfigs(acpSessionId: string | undefined): readonly DecodedConfigOption[] | undefined {
+    if (!acpSessionId) return undefined
+    const options = this.pendingOpenedConfigs.get(acpSessionId)
+    this.pendingOpenedConfigs.delete(acpSessionId)
+    return options
+  }
+
+  private async commitDiscoveredModels(nextModels: readonly ModelConfig[]): Promise<void> {
+    if (modelsEqual(this.lastDiscoveredModels, nextModels)) return
+    const persisted = await this.deps.onModelsDiscovered?.(nextModels)
+    const effective = persisted && persisted.length > 0 ? persisted : nextModels
+    for (const model of effective) {
+      if (model.contextLimit !== undefined && model.contextLimit > 0) {
+        this.knownContextLimits.set(model.id, model.contextLimit)
+      }
+    }
+    this.lastDiscoveredModels = [...effective]
+  }
+
+  private async applyObservedUsageSize(targetModelId: string, observedSize: number): Promise<void> {
+    if (targetModelId === "default" && !this.lastDiscoveredModels.some((model) => model.id === "default")) {
+      return
+    }
+
+    const baseModels: readonly ModelConfig[] =
+      this.lastDiscoveredModels.length > 0
+        ? this.lastDiscoveredModels
+        : this.deps.server.models.every((model) => model.id === "default")
+          ? []
+          : this.deps.server.models
+    const matchIndex = baseModels.findIndex((model) => model.id === targetModelId)
+
+    if (
+      matchIndex >= 0 &&
+      baseModels[matchIndex]?.contextLimit === observedSize &&
+      this.lastDiscoveredModels.length > 0
+    ) {
+      return
+    }
+
+    this.knownContextLimits.set(targetModelId, observedSize)
+    const updatedModels: ModelConfig[] =
+      matchIndex >= 0
+        ? baseModels.map((model, index) => (index === matchIndex ? { ...model, contextLimit: observedSize } : model))
+        : [...baseModels, { id: targetModelId, name: targetModelId, contextLimit: observedSize }]
+
+    await this.commitDiscoveredModels(updatedModels)
+  }
+
   private handleUsageSizeUpdate(modelId: string | undefined, rawSize: number | null | undefined): Promise<void> {
-    if (rawSize == null || !Number.isFinite(rawSize) || rawSize <= 0) return Promise.resolve()
-    const observedSize = Math.floor(rawSize)
-    if (observedSize <= 0) return Promise.resolve()
+    const observedSize = parsePositiveIntSize(rawSize)
+    if (observedSize === undefined) return Promise.resolve()
     const targetModelId = modelId && modelId.length > 0 ? modelId : undefined
     if (!targetModelId) return Promise.resolve()
 
-    return this.enqueueModelsReport(async () => {
-      if (targetModelId === "default" && !this.lastDiscoveredModels.some((model) => model.id === "default")) {
-        return
-      }
-
-      const baseModels: readonly ModelConfig[] =
-        this.lastDiscoveredModels.length > 0 ? this.lastDiscoveredModels : this.deps.server.models
-      const matchIndex = baseModels.findIndex((model) => model.id === targetModelId)
-
-      if (
-        matchIndex >= 0 &&
-        baseModels[matchIndex]?.contextLimit === observedSize &&
-        this.lastDiscoveredModels.length > 0
-      ) {
-        return
-      }
-
-      this.knownContextLimits.set(targetModelId, observedSize)
-      const updatedModels: ModelConfig[] =
-        matchIndex >= 0
-          ? baseModels.map((model, index) => (index === matchIndex ? { ...model, contextLimit: observedSize } : model))
-          : [...baseModels, { id: targetModelId, name: targetModelId, contextLimit: observedSize }]
-
-      if (modelsEqual(this.lastDiscoveredModels, updatedModels)) return
-      this.lastDiscoveredModels = [...updatedModels]
-      await this.deps.onModelsDiscovered?.(updatedModels)
-    })
+    return this.enqueueModelsReport(() => this.applyObservedUsageSize(targetModelId, observedSize))
   }
 
   private async routeSessionUpdate(acpSessionId: string, update: unknown): Promise<void> {
@@ -1355,9 +1615,18 @@ export class AcpSessionStore {
 
     const ephemeral = this.ephemeralListeners.get(rootAcpSessionId)
     if (ephemeral) {
-      ephemeral(update, sourceSessionId)
+      if (configUpdate._tag === "Some") {
+        const nextModel = findModelConfigOption(configUpdate.value.configOptions, this.deps.server.modelConfigOptionId)
+        if (nextModel?.currentValue) {
+          ephemeral.modelId = nextModel.currentValue
+        }
+      }
+      ephemeral.onUpdate(update, sourceSessionId)
       if (configUpdate._tag === "Some") {
         await this.handleDiscoveredConfigOptions(configUpdate.value.configOptions)
+      }
+      if (usageSizeUpdate._tag === "Some") {
+        await this.handleUsageSizeUpdate(ephemeral.modelId, usageSizeUpdate.value.size)
       }
       return
     }
@@ -1406,7 +1675,11 @@ export class AcpSessionStore {
           await this.handleDiscoveredConfigOptions(configUpdate.value.configOptions)
         }
         if (usageSizeUpdate._tag === "Some") {
-          await this.handleUsageSizeUpdate(updatedModelId, usageSizeUpdate.value.size)
+          if (state.pendingModelSelection) {
+            this.recordPendingObservedSize(rootAcpSessionId, usageSizeUpdate.value.size)
+          } else {
+            await this.handleUsageSizeUpdate(updatedModelId, usageSizeUpdate.value.size)
+          }
         }
         if (configUpdate._tag === "Some" || usageSizeUpdate._tag === "Some") {
           return
@@ -1414,14 +1687,43 @@ export class AcpSessionStore {
       }
     }
 
+    if (usageSizeUpdate._tag === "Some" && sourceSessionId === undefined) {
+      this.recordPendingObservedSize(rootAcpSessionId, usageSizeUpdate.value.size)
+    }
     if (configUpdate._tag === "Some") {
+      this.recordPendingOpenedConfigs(rootAcpSessionId, configUpdate.value.configOptions)
       await this.handleDiscoveredConfigOptions(configUpdate.value.configOptions)
     }
   }
 
-  private reportDiscoveredModels(discovered: readonly ModelConfig[]): Promise<void> {
-    if (discovered.length === 0) return Promise.resolve()
+  private reportDiscoveredModels(
+    discovered: readonly ModelConfig[],
+    observedLimit?: { readonly modelId?: string; readonly size?: number },
+  ): Promise<void> {
+    const validObservedSize = parsePositiveIntSize(observedLimit?.size)
+    const observedModelId =
+      validObservedSize !== undefined && observedLimit?.modelId && observedLimit.modelId.length > 0
+        ? observedLimit.modelId
+        : undefined
+
+    if (discovered.length === 0 && observedModelId === undefined) return Promise.resolve()
+
     return this.enqueueModelsReport(async () => {
+      if (discovered.length === 0) {
+        if (observedModelId && validObservedSize !== undefined) {
+          await this.applyObservedUsageSize(observedModelId, validObservedSize)
+        }
+        return
+      }
+
+      if (
+        observedModelId &&
+        validObservedSize !== undefined &&
+        (observedModelId !== "default" || discovered.some((model) => model.id === "default"))
+      ) {
+        this.knownContextLimits.set(observedModelId, validObservedSize)
+      }
+
       const merged: ModelConfig[] = discovered.map((model) => {
         if (model.contextLimit !== undefined && model.contextLimit > 0) {
           this.knownContextLimits.set(model.id, model.contextLimit)
@@ -1430,9 +1732,7 @@ export class AcpSessionStore {
         const knownLimit = this.knownContextLimits.get(model.id)
         return knownLimit !== undefined && knownLimit > 0 ? { ...model, contextLimit: knownLimit } : model
       })
-      if (modelsEqual(this.lastDiscoveredModels, merged)) return
-      this.lastDiscoveredModels = [...merged]
-      await this.deps.onModelsDiscovered?.(merged)
+      await this.commitDiscoveredModels(merged)
     })
   }
 
@@ -1449,34 +1749,38 @@ export class AcpSessionStore {
     readonly prompt: LanguageModelV3Prompt
     readonly totalUserMessages: number
     readonly signal?: AbortSignal
-  }): Promise<{
-    readonly acpSessionId: string
-    readonly createdNew: boolean
-    readonly sentPromptCount: number
-    readonly sentMessageCount?: number
-    readonly lastUserFingerprint?: string
-    readonly currentModelId?: string
-    readonly currentThoughtLevel?: string
-    readonly configOptions: readonly DecodedConfigOption[]
-    readonly legacyModels: readonly ModelConfig[]
-    readonly usesLegacyModelMethod: boolean
-    readonly discoveredModels: readonly ModelConfig[]
-  }> {
+  }): Promise<OpenedPrimarySession> {
     let existing = this.primarySessions.get(input.opencodeSessionId)
     if (!existing) {
-      const cachedAcpId = await raceWithAbort(
-        this.deps.sessionIdCache?.get(input.opencodeSessionId) ?? Promise.resolve(undefined),
-        input.signal,
-      )
-      existing = {
-        kind: "idle",
-        ...(cachedAcpId !== undefined ? { lastKnownAcpSessionId: cachedAcpId } : {}),
-        sentPromptCount: 0,
-        configOptions: [],
-        legacyModels: [],
-        usesLegacyModelMethod: false,
+      const suspended = this.suspendedSessionStates.get(input.opencodeSessionId)
+      if (suspended) {
+        existing = suspended
+        this.primarySessions.set(input.opencodeSessionId, existing)
+      } else {
+        const persistedState = await raceWithAbort(
+          this.deps.sessionStateCache?.get(input.opencodeSessionId) ?? Promise.resolve(undefined),
+          input.signal,
+        )
+        const cachedAcpId =
+          persistedState?.acpSessionId ??
+          (await raceWithAbort(
+            this.deps.sessionIdCache?.get(input.opencodeSessionId) ?? Promise.resolve(undefined),
+            input.signal,
+          ))
+        existing = {
+          kind: "idle",
+          ...(cachedAcpId !== undefined ? { lastKnownAcpSessionId: cachedAcpId } : {}),
+          sentPromptCount: persistedState?.sentPromptCount ?? 0,
+          ...(persistedState !== undefined ? { sentMessageCount: persistedState.sentMessageCount } : {}),
+          ...(persistedState?.lastUserFingerprint !== undefined
+            ? { lastUserFingerprint: persistedState.lastUserFingerprint }
+            : {}),
+          configOptions: [],
+          legacyModels: [],
+          usesLegacyModelMethod: false,
+        }
+        this.primarySessions.set(input.opencodeSessionId, existing)
       }
-      this.primarySessions.set(input.opencodeSessionId, existing)
     }
 
     const currentFingerprint = computeUserFingerprint(input.prompt, existing.sentPromptCount)
@@ -1495,6 +1799,7 @@ export class AcpSessionStore {
         ...(existing.lastUserFingerprint !== undefined ? { lastUserFingerprint: existing.lastUserFingerprint } : {}),
         currentModelId: existing.currentModelId,
         currentThoughtLevel: existing.currentThoughtLevel,
+        ...(existing.defaultThoughtLevel !== undefined ? { defaultThoughtLevel: existing.defaultThoughtLevel } : {}),
         configOptions: existing.configOptions,
         legacyModels: existing.legacyModels,
         usesLegacyModelMethod: existing.usesLegacyModelMethod,
@@ -1523,7 +1828,14 @@ export class AcpSessionStore {
         )
         const loaded = decodeNewOrLoadSessionResponse(rawLoad)
         const acpSessionId = loaded.sessionId ?? existing.lastKnownAcpSessionId
-        const configOptions = loaded.configOptions ?? existing.configOptions
+        if (acpSessionId) {
+          await raceWithAbort(input.conn.drainUpdates(acpSessionId), input.signal)
+        }
+        const observedContextSize = this.takePendingObservedSize(acpSessionId)
+        const drainedConfigs = this.takePendingOpenedConfigs(acpSessionId)
+        const configOptions =
+          drainedConfigs ??
+          (loaded.configOptions && loaded.configOptions.length > 0 ? loaded.configOptions : existing.configOptions)
         const selection = resolveSessionSelectionState({
           configOptions,
           models: loaded.models,
@@ -1533,28 +1845,34 @@ export class AcpSessionStore {
           previousLegacyModels: existing.legacyModels,
           previousUsesLegacy: existing.usesLegacyModelMethod,
         })
-        const restoredPromptCount =
-          existing.sentPromptCount > 0
-            ? existing.sentPromptCount
-            : input.totalUserMessages > 0
-              ? Math.max(0, input.totalUserMessages - 1)
-              : 0
+        const hasExactCounts = existing.sentPromptCount > 0 || existing.sentMessageCount !== undefined
+        const restoredPromptCount = hasExactCounts
+          ? existing.sentPromptCount
+          : input.totalUserMessages > 0
+            ? Math.max(0, input.totalUserMessages - 1)
+            : 0
         const restoredFingerprint =
           existing.lastUserFingerprint ?? computeUserFingerprint(input.prompt, restoredPromptCount)
+        const defaultThoughtLevel =
+          existing.defaultThoughtLevel ??
+          findThoughtConfigOption(configOptions)?.currentValue ??
+          selection.currentThoughtLevel
         return {
           acpSessionId,
           createdNew: false,
           sentPromptCount: restoredPromptCount,
-          ...(existing.sentPromptCount > 0 && existing.sentMessageCount !== undefined
+          ...(hasExactCounts && existing.sentMessageCount !== undefined
             ? { sentMessageCount: existing.sentMessageCount }
             : {}),
           ...(restoredFingerprint !== undefined ? { lastUserFingerprint: restoredFingerprint } : {}),
           currentModelId: selection.currentModelId,
           currentThoughtLevel: selection.currentThoughtLevel,
+          ...(defaultThoughtLevel !== undefined ? { defaultThoughtLevel } : {}),
           configOptions,
           legacyModels: selection.legacyModels,
           usesLegacyModelMethod: selection.usesLegacyModelMethod,
           discoveredModels: selection.discoveredModels,
+          ...(observedContextSize !== undefined ? { observedContextSize } : {}),
         }
       } catch (error) {
         if (input.signal?.aborted) {
@@ -1595,7 +1913,10 @@ export class AcpSessionStore {
     if (!created.sessionId) {
       throw new Error("ACP session/new response did not include sessionId")
     }
-    const configOptions = created.configOptions ?? []
+    await raceWithAbort(input.conn.drainUpdates(created.sessionId), input.signal)
+    const observedContextSize = this.takePendingObservedSize(created.sessionId)
+    const drainedConfigs = this.takePendingOpenedConfigs(created.sessionId)
+    const configOptions = drainedConfigs ?? created.configOptions ?? []
     const selection = resolveSessionSelectionState({
       configOptions,
       models: created.models,
@@ -1608,10 +1929,12 @@ export class AcpSessionStore {
       sentMessageCount: 0,
       currentModelId: selection.currentModelId,
       currentThoughtLevel: selection.currentThoughtLevel,
+      ...(selection.currentThoughtLevel !== undefined ? { defaultThoughtLevel: selection.currentThoughtLevel } : {}),
       configOptions,
       legacyModels: selection.legacyModels,
       usesLegacyModelMethod: selection.usesLegacyModelMethod,
       discoveredModels: selection.discoveredModels,
+      ...(observedContextSize !== undefined ? { observedContextSize } : {}),
     }
   }
 
@@ -1644,11 +1967,14 @@ export class AcpSessionStore {
     readonly thoughtLevel?: string
     readonly currentModelId?: string
     readonly currentThoughtLevel?: string
+    readonly defaultThoughtLevel?: string
     readonly configOptions: readonly DecodedConfigOption[]
     readonly usesLegacyModelMethod: boolean
+    readonly getLatestConfigOptions?: () => readonly DecodedConfigOption[] | undefined
   }): Promise<{
     readonly currentModelId?: string
     readonly currentThoughtLevel?: string
+    readonly defaultThoughtLevel?: string
     readonly configOptions: readonly DecodedConfigOption[]
   }> {
     let activeConfigOptions = input.configOptions
@@ -1656,12 +1982,31 @@ export class AcpSessionStore {
     let thoughtOption = findThoughtConfigOption(activeConfigOptions)
     let activeModelId = input.currentModelId ?? modelOption?.currentValue
     let activeThoughtLevel = input.currentThoughtLevel ?? thoughtOption?.currentValue
+    let baselineThoughtLevel = input.defaultThoughtLevel ?? thoughtOption?.currentValue
+
+    const syncAfterDrain = async (
+      preDrainConfig: readonly DecodedConfigOption[] | undefined,
+      fallbackConfig?: readonly DecodedConfigOption[],
+    ) => {
+      await input.conn.drainUpdates(input.acpSessionId)
+      const postDrainConfig = input.getLatestConfigOptions?.()
+      const notifiedEphemeral = this.takePendingOpenedConfigs(input.acpSessionId)
+      const notifiedConfig = notifiedEphemeral ?? (postDrainConfig !== preDrainConfig ? postDrainConfig : undefined)
+      const validFallback = fallbackConfig && fallbackConfig.length > 0 ? fallbackConfig : undefined
+      const latestConfig = notifiedConfig ?? validFallback ?? postDrainConfig
+      if (latestConfig && latestConfig.length > 0) {
+        activeConfigOptions = latestConfig
+        modelOption = findModelConfigOption(activeConfigOptions, this.deps.server.modelConfigOptionId)
+        thoughtOption = findThoughtConfigOption(activeConfigOptions)
+      }
+    }
 
     if (input.modelId && input.modelId !== "default" && input.modelId !== activeModelId) {
       const modelConfigId = modelOption ? getConfigOptionId(modelOption) : undefined
       if (modelOption && modelConfigId) {
         if (modelOption.currentValue !== input.modelId) {
           try {
+            const preDrain = input.getLatestConfigOptions?.()
             const nextConfig = await this.setSessionConfigValue({
               conn: input.conn,
               acpSessionId: input.acpSessionId,
@@ -1669,15 +2014,10 @@ export class AcpSessionStore {
               value: input.modelId,
               configOptions: activeConfigOptions,
             })
-            if (nextConfig) {
-              activeConfigOptions = nextConfig
-              modelOption = findModelConfigOption(activeConfigOptions, this.deps.server.modelConfigOptionId)
-              thoughtOption = findThoughtConfigOption(activeConfigOptions)
-              activeModelId = modelOption?.currentValue ?? input.modelId
-              activeThoughtLevel = thoughtOption?.currentValue ?? activeThoughtLevel
-            } else {
-              activeModelId = input.modelId
-            }
+            await syncAfterDrain(preDrain, nextConfig)
+            activeModelId = modelOption?.currentValue ?? input.modelId
+            activeThoughtLevel = thoughtOption?.currentValue ?? activeThoughtLevel
+            baselineThoughtLevel = thoughtOption?.currentValue ?? baselineThoughtLevel
           } catch (error) {
             if (isAuthRequiredError(error) !== undefined || !isMethodNotFoundError(error)) {
               throw error
@@ -1688,11 +2028,15 @@ export class AcpSessionStore {
         }
       } else if (input.usesLegacyModelMethod) {
         try {
+          const preDrain = input.getLatestConfigOptions?.()
           await input.conn.context.request("session/set_model", {
             sessionId: input.acpSessionId,
             modelId: input.modelId,
           })
+          await syncAfterDrain(preDrain)
           activeModelId = input.modelId
+          activeThoughtLevel = thoughtOption?.currentValue ?? activeThoughtLevel
+          baselineThoughtLevel = thoughtOption?.currentValue ?? baselineThoughtLevel
         } catch (error) {
           if (isAuthRequiredError(error) !== undefined || !isMethodNotFoundError(error)) {
             throw error
@@ -1702,30 +2046,27 @@ export class AcpSessionStore {
     }
 
     const thoughtConfigId = thoughtOption ? getConfigOptionId(thoughtOption) : undefined
+    const desiredThoughtLevel =
+      input.thoughtLevel !== undefined && input.thoughtLevel.length > 0 ? input.thoughtLevel : baselineThoughtLevel
     if (
       thoughtOption &&
       thoughtConfigId &&
-      input.thoughtLevel !== undefined &&
-      input.thoughtLevel.length > 0 &&
-      input.thoughtLevel !== activeThoughtLevel
+      desiredThoughtLevel !== undefined &&
+      desiredThoughtLevel !== activeThoughtLevel
     ) {
       const validLevels = extractUniqueOptionValues(thoughtOption)
-      if (validLevels.includes(input.thoughtLevel)) {
+      if (validLevels.includes(desiredThoughtLevel)) {
         try {
+          const preDrain = input.getLatestConfigOptions?.()
           const nextConfig = await this.setSessionConfigValue({
             conn: input.conn,
             acpSessionId: input.acpSessionId,
             configId: thoughtConfigId,
-            value: input.thoughtLevel,
+            value: desiredThoughtLevel,
             configOptions: activeConfigOptions,
           })
-          if (nextConfig) {
-            activeConfigOptions = nextConfig
-            const refreshedThought = findThoughtConfigOption(activeConfigOptions)
-            activeThoughtLevel = refreshedThought?.currentValue ?? input.thoughtLevel
-          } else {
-            activeThoughtLevel = input.thoughtLevel
-          }
+          await syncAfterDrain(preDrain, nextConfig)
+          activeThoughtLevel = thoughtOption?.currentValue ?? desiredThoughtLevel
         } catch (error) {
           if (isAuthRequiredError(error) !== undefined) {
             throw error
@@ -1737,6 +2078,7 @@ export class AcpSessionStore {
     return {
       currentModelId: activeModelId,
       currentThoughtLevel: activeThoughtLevel,
+      ...(baselineThoughtLevel !== undefined ? { defaultThoughtLevel: baselineThoughtLevel } : {}),
       configOptions: activeConfigOptions,
     }
   }
@@ -1807,256 +2149,340 @@ export class AcpSessionStore {
     if (input.signal?.aborted) {
       return { stopReason: "cancelled" }
     }
-    const cwd = input.cwd ?? this.deps.server.cwd ?? this.deps.defaultCwd
-    const totalUserMessages = countUserMessages(input.prompt)
-    let conn: AcpProcessConnection
-    let session: {
-      readonly acpSessionId: string
-      readonly createdNew: boolean
-      readonly sentPromptCount: number
-      readonly sentMessageCount?: number
-      readonly lastUserFingerprint?: string
-      readonly currentModelId?: string
-      readonly currentThoughtLevel?: string
-      readonly configOptions: readonly DecodedConfigOption[]
-      readonly legacyModels: readonly ModelConfig[]
-      readonly usesLegacyModelMethod: boolean
-      readonly discoveredModels: readonly ModelConfig[]
-    }
-
     try {
-      const opened = await raceWithAbort(
-        this.enqueueLifecycle(async () => {
-          if (input.signal?.aborted || this.closed) {
-            throw new Error("Operation aborted")
-          }
-          const currentConn = await raceWithAbort(this.ensureConnection(this.storeAbort.signal), input.signal)
-          const openedSession = await this.openOrResumePrimarySession({
-            conn: currentConn,
-            opencodeSessionId: input.opencodeSessionId,
-            cwd,
-            agent: input.agent,
-            prompt: input.prompt,
-            totalUserMessages,
-            signal: input.signal,
-          })
-          if (input.signal?.aborted || this.closed) {
-            if (openedSession.createdNew && currentConn.isAlive() && !this.closed) {
-              void currentConn.context
-                .request("session/close", { sessionId: openedSession.acpSessionId })
-                .catch(() => {})
+      const cwd = this.deps.server.cwd ?? input.cwd ?? this.deps.defaultCwd
+      const totalUserMessages = countUserMessages(input.prompt)
+      let conn: AcpProcessConnection
+      let session: OpenedPrimarySession
+
+      try {
+        const opened = await raceWithAbort(
+          this.enqueueLifecycle(async () => {
+            if (input.signal?.aborted || this.closed) {
+              throw new Error("Operation aborted")
             }
-            throw new Error("Operation aborted")
-          }
-          if (openedSession.createdNew) {
-            this.subagentMetadata.delete(input.opencodeSessionId)
-            await this.deps.sessionIdCache?.set(input.opencodeSessionId, openedSession.acpSessionId)
-          }
-          if (input.signal?.aborted || this.closed) {
-            if (openedSession.createdNew) {
-              await this.deps.sessionIdCache?.delete(input.opencodeSessionId)
-              if (currentConn.isAlive() && !this.closed) {
+            const currentConn = await raceWithAbort(this.ensureConnection(this.storeAbort.signal), input.signal)
+            const openedSession = await this.openOrResumePrimarySession({
+              conn: currentConn,
+              opencodeSessionId: input.opencodeSessionId,
+              cwd,
+              agent: input.agent,
+              prompt: input.prompt,
+              totalUserMessages,
+              signal: input.signal,
+            })
+            if (input.signal?.aborted || this.closed) {
+              if (openedSession.createdNew && currentConn.isAlive() && !this.closed) {
                 void currentConn.context
                   .request("session/close", { sessionId: openedSession.acpSessionId })
                   .catch(() => {})
               }
+              throw new Error("Operation aborted")
             }
-            throw new Error("Operation aborted")
-          }
-          this.acpContexts.set(openedSession.acpSessionId, {
-            sessionId: input.opencodeSessionId,
-            agent: input.agent,
-            cwd,
-          })
-          this.primarySessions.set(input.opencodeSessionId, {
-            kind: "ready",
-            acpSessionId: openedSession.acpSessionId,
-            cwd,
-            sentPromptCount: openedSession.sentPromptCount,
-            ...(openedSession.sentMessageCount !== undefined
-              ? { sentMessageCount: openedSession.sentMessageCount }
-              : {}),
-            ...(openedSession.lastUserFingerprint !== undefined
-              ? { lastUserFingerprint: openedSession.lastUserFingerprint }
-              : {}),
-            currentModelId: openedSession.currentModelId,
-            currentThoughtLevel: openedSession.currentThoughtLevel,
-            configOptions: openedSession.configOptions,
-            legacyModels: openedSession.legacyModels,
-            usesLegacyModelMethod: openedSession.usesLegacyModelMethod,
-          })
-          return { conn: currentConn, session: openedSession }
-        }),
-        input.signal,
-      )
-      conn = opened.conn
-      session = opened.session
-    } catch (error) {
-      if (input.signal?.aborted && !this.closed) {
+            if (openedSession.createdNew) {
+              this.subagentMetadata.delete(input.opencodeSessionId)
+            }
+            this.acpContexts.set(openedSession.acpSessionId, {
+              sessionId: input.opencodeSessionId,
+              agent: input.agent,
+              cwd,
+            })
+            this.primarySessions.set(input.opencodeSessionId, {
+              kind: "ready",
+              acpSessionId: openedSession.acpSessionId,
+              cwd,
+              sentPromptCount: openedSession.sentPromptCount,
+              ...(openedSession.sentMessageCount !== undefined
+                ? { sentMessageCount: openedSession.sentMessageCount }
+                : {}),
+              ...(openedSession.lastUserFingerprint !== undefined
+                ? { lastUserFingerprint: openedSession.lastUserFingerprint }
+                : {}),
+              currentModelId: openedSession.currentModelId,
+              currentThoughtLevel: openedSession.currentThoughtLevel,
+              ...(openedSession.defaultThoughtLevel !== undefined
+                ? { defaultThoughtLevel: openedSession.defaultThoughtLevel }
+                : {}),
+              configOptions: openedSession.configOptions,
+              legacyModels: openedSession.legacyModels,
+              usesLegacyModelMethod: openedSession.usesLegacyModelMethod,
+            })
+            return { conn: currentConn, session: openedSession }
+          }),
+          input.signal,
+        )
+        conn = opened.conn
+        session = opened.session
+      } catch (error) {
+        if (input.signal?.aborted && !this.closed) {
+          return { stopReason: "cancelled" }
+        }
+        const authMessage = isAuthRequiredError(error)
+        if (authMessage !== undefined) {
+          await this.deps.onAuthStateChange?.({ status: "needs_auth", message: authMessage })
+        }
+        if (this.connection && !this.connection.isAlive()) {
+          throw await enrichProcessCrashError(error, this.connection)
+        }
+        throw error
+      }
+
+      const effectiveOpenedModelId =
+        session.currentModelId ?? (input.modelId && input.modelId !== "default" ? input.modelId : undefined)
+      await this.reportDiscoveredModels(session.discoveredModels, {
+        ...(effectiveOpenedModelId !== undefined ? { modelId: effectiveOpenedModelId } : {}),
+        ...(session.observedContextSize !== undefined ? { size: session.observedContextSize } : {}),
+      })
+      this.syncedLiveModels = true
+
+      if (input.signal?.aborted) {
         return { stopReason: "cancelled" }
       }
-      const authMessage = isAuthRequiredError(error)
-      if (authMessage !== undefined) {
-        await this.deps.onAuthStateChange?.({ status: "needs_auth", message: authMessage })
+
+      const preSelectionState = this.primarySessions.get(input.opencodeSessionId)
+      if (preSelectionState?.kind === "ready" && !preSelectionState.pendingModelSelection) {
+        this.primarySessions.set(input.opencodeSessionId, {
+          ...preSelectionState,
+          pendingModelSelection: true,
+        })
       }
-      if (this.connection && !this.connection.isAlive()) {
-        throw await enrichProcessCrashError(error, this.connection)
+      this.pendingObservedSizes.delete(session.acpSessionId)
+
+      let selected: Awaited<ReturnType<AcpSessionStore["applyModelSelection"]>>
+      try {
+        selected = await raceWithAbort(
+          this.applyModelSelection({
+            conn,
+            acpSessionId: session.acpSessionId,
+            modelId: input.modelId,
+            thoughtLevel: input.thoughtLevel,
+            currentModelId: session.currentModelId,
+            currentThoughtLevel: session.currentThoughtLevel,
+            defaultThoughtLevel: session.defaultThoughtLevel,
+            configOptions: session.configOptions,
+            usesLegacyModelMethod: session.usesLegacyModelMethod,
+            getLatestConfigOptions: () => {
+              const latest = this.primarySessions.get(input.opencodeSessionId)
+              return latest && (latest.kind === "ready" || latest.kind === "prompting")
+                ? latest.configOptions
+                : undefined
+            },
+          }),
+          input.signal,
+        )
+        await raceWithAbort(conn.drainUpdates(session.acpSessionId), input.signal)
+      } catch (error) {
+        const currentState = this.primarySessions.get(input.opencodeSessionId)
+        if (currentState?.kind === "ready" && currentState.pendingModelSelection) {
+          const { pendingModelSelection: _, ...cleared } = currentState
+          this.primarySessions.set(input.opencodeSessionId, cleared)
+        }
+        this.pendingObservedSizes.delete(session.acpSessionId)
+        if (input.signal?.aborted && !this.closed) {
+          return { stopReason: "cancelled" }
+        }
+        const authMessage = isAuthRequiredError(error)
+        if (authMessage !== undefined) {
+          await this.deps.onAuthStateChange?.({ status: "needs_auth", message: authMessage })
+        }
+        if (!conn.isAlive()) {
+          this.handleProcessDisconnect()
+        }
+        throw await enrichProcessCrashError(error, conn)
       }
-      throw error
-    }
+      const currentState = this.primarySessions.get(input.opencodeSessionId)
+      const activeConfigOptions =
+        selected.configOptions.length > 0
+          ? selected.configOptions
+          : currentState && (currentState.kind === "ready" || currentState.kind === "prompting")
+            ? currentState.configOptions
+            : session.configOptions
+      const activeModelId =
+        selected.currentModelId ??
+        (currentState && (currentState.kind === "ready" || currentState.kind === "prompting")
+          ? currentState.currentModelId
+          : undefined)
+      const activeThoughtLevel =
+        selected.currentThoughtLevel ??
+        (currentState && (currentState.kind === "ready" || currentState.kind === "prompting")
+          ? currentState.currentThoughtLevel
+          : undefined)
+      const activeDefaultThoughtLevel = selected.defaultThoughtLevel ?? session.defaultThoughtLevel
 
-    if (session.discoveredModels.length > 0) {
-      await this.reportDiscoveredModels(session.discoveredModels)
-    }
-
-    if (input.signal?.aborted) {
-      return { stopReason: "cancelled" }
-    }
-
-    const selected = await raceWithAbort(
-      this.applyModelSelection({
-        conn,
-        acpSessionId: session.acpSessionId,
-        modelId: input.modelId,
-        thoughtLevel: input.thoughtLevel,
-        currentModelId: session.currentModelId,
-        currentThoughtLevel: session.currentThoughtLevel,
-        configOptions: session.configOptions,
-        usesLegacyModelMethod: session.usesLegacyModelMethod,
-      }),
-      input.signal,
-    ).catch((error) => {
-      if (input.signal?.aborted && !this.closed) {
-        return undefined
+      if (currentState?.kind === "ready") {
+        this.primarySessions.set(input.opencodeSessionId, {
+          kind: "ready",
+          acpSessionId: currentState.acpSessionId,
+          cwd: currentState.cwd,
+          sentPromptCount: currentState.sentPromptCount,
+          ...(currentState.sentMessageCount !== undefined ? { sentMessageCount: currentState.sentMessageCount } : {}),
+          ...(currentState.lastUserFingerprint !== undefined
+            ? { lastUserFingerprint: currentState.lastUserFingerprint }
+            : {}),
+          currentModelId: activeModelId,
+          currentThoughtLevel: activeThoughtLevel,
+          ...(activeDefaultThoughtLevel !== undefined ? { defaultThoughtLevel: activeDefaultThoughtLevel } : {}),
+          configOptions: activeConfigOptions,
+          legacyModels: currentState.legacyModels,
+          usesLegacyModelMethod: currentState.usesLegacyModelMethod,
+        })
       }
-      throw error
-    })
-    if (!selected || input.signal?.aborted) {
-      return { stopReason: "cancelled" }
-    }
+      const selectionObservedSize = this.takePendingObservedSize(session.acpSessionId)
+      const effectiveSelectedModelId =
+        activeModelId ?? (input.modelId && input.modelId !== "default" ? input.modelId : undefined)
+      if (selectionObservedSize !== undefined && effectiveSelectedModelId) {
+        await this.handleUsageSizeUpdate(effectiveSelectedModelId, selectionObservedSize)
+      }
 
-    const activeModelId = selected.currentModelId
-    const activeThoughtLevel = selected.currentThoughtLevel
-    const activeConfigOptions = selected.configOptions
+      const built = buildPromptBlocks({
+        prompt: input.prompt,
+        sentPromptCount: session.sentPromptCount,
+        ...(session.sentMessageCount !== undefined ? { sentMessageCount: session.sentMessageCount } : {}),
+        capabilities: conn.agentCapabilities.promptCapabilities,
+        forwardSystemPrompt: this.deps.server.forwardSystemPrompt ?? false,
+      })
 
-    const built = buildPromptBlocks({
-      prompt: input.prompt,
-      sentPromptCount: session.sentPromptCount,
-      ...(session.sentMessageCount !== undefined ? { sentMessageCount: session.sentMessageCount } : {}),
-      capabilities: conn.agentCapabilities.promptCapabilities,
-      forwardSystemPrompt: this.deps.server.forwardSystemPrompt ?? false,
-    })
+      if (built.blocks.length === 0) {
+        const nextReady = {
+          kind: "ready" as const,
+          acpSessionId: session.acpSessionId,
+          cwd,
+          sentPromptCount: session.sentPromptCount,
+          sentMessageCount: input.prompt.length,
+          ...(session.lastUserFingerprint !== undefined ? { lastUserFingerprint: session.lastUserFingerprint } : {}),
+          currentModelId: activeModelId,
+          currentThoughtLevel: activeThoughtLevel,
+          ...(activeDefaultThoughtLevel !== undefined ? { defaultThoughtLevel: activeDefaultThoughtLevel } : {}),
+          configOptions: activeConfigOptions,
+          legacyModels: session.legacyModels,
+          usesLegacyModelMethod: session.usesLegacyModelMethod,
+        }
+        this.primarySessions.set(input.opencodeSessionId, nextReady)
+        this.suspendedSessionStates.set(input.opencodeSessionId, this.toIdleState(nextReady))
+        await this.deps.sessionIdCache?.set(input.opencodeSessionId, session.acpSessionId)
+        await this.deps.sessionStateCache?.set(input.opencodeSessionId, {
+          acpSessionId: session.acpSessionId,
+          sentPromptCount: session.sentPromptCount,
+          sentMessageCount: input.prompt.length,
+          ...(session.lastUserFingerprint !== undefined ? { lastUserFingerprint: session.lastUserFingerprint } : {}),
+        })
+        return { stopReason: "end_turn" }
+      }
 
-    if (built.blocks.length === 0) {
       this.primarySessions.set(input.opencodeSessionId, {
-        kind: "ready",
+        kind: "prompting",
         acpSessionId: session.acpSessionId,
         cwd,
         sentPromptCount: session.sentPromptCount,
-        sentMessageCount: input.prompt.length,
+        ...(session.sentMessageCount !== undefined ? { sentMessageCount: session.sentMessageCount } : {}),
         ...(session.lastUserFingerprint !== undefined ? { lastUserFingerprint: session.lastUserFingerprint } : {}),
         currentModelId: activeModelId,
+        requestedModelId: input.modelId,
         currentThoughtLevel: activeThoughtLevel,
+        ...(activeDefaultThoughtLevel !== undefined ? { defaultThoughtLevel: activeDefaultThoughtLevel } : {}),
         configOptions: activeConfigOptions,
         legacyModels: session.legacyModels,
         usesLegacyModelMethod: session.usesLegacyModelMethod,
+        onUpdate: input.onUpdate,
       })
-      return { stopReason: "end_turn" }
-    }
 
-    this.primarySessions.set(input.opencodeSessionId, {
-      kind: "prompting",
-      acpSessionId: session.acpSessionId,
-      cwd,
-      sentPromptCount: session.sentPromptCount,
-      ...(session.sentMessageCount !== undefined ? { sentMessageCount: session.sentMessageCount } : {}),
-      ...(session.lastUserFingerprint !== undefined ? { lastUserFingerprint: session.lastUserFingerprint } : {}),
-      currentModelId: activeModelId,
-      requestedModelId: input.modelId,
-      currentThoughtLevel: activeThoughtLevel,
-      configOptions: activeConfigOptions,
-      legacyModels: session.legacyModels,
-      usesLegacyModelMethod: session.usesLegacyModelMethod,
-      onUpdate: input.onUpdate,
-    })
-
-    try {
-      const response = await this.requestPromptWithCancelGrace({
-        conn,
-        acpSessionId: session.acpSessionId,
-        blocks: built.blocks,
-        signal: input.signal,
-      })
-      await this.deps.onAuthStateChange?.(undefined)
-
-      const latest = this.primarySessions.get(input.opencodeSessionId)
-      const latestConfig =
-        latest && (latest.kind === "prompting" || latest.kind === "ready") ? latest.configOptions : activeConfigOptions
-      const latestModelId =
-        latest && (latest.kind === "prompting" || latest.kind === "ready") ? latest.currentModelId : activeModelId
-      const latestThoughtLevel =
-        latest && (latest.kind === "prompting" || latest.kind === "ready")
-          ? latest.currentThoughtLevel
-          : activeThoughtLevel
-
-      const nextFingerprint = computeUserFingerprint(input.prompt, built.totalUserMessages)
-      if (
-        !this.closed &&
-        latest &&
-        (latest.kind === "prompting" || latest.kind === "ready") &&
-        latest.acpSessionId === session.acpSessionId
-      ) {
-        this.primarySessions.set(input.opencodeSessionId, {
-          kind: "ready",
+      try {
+        const response = await this.requestPromptWithCancelGrace({
+          conn,
           acpSessionId: session.acpSessionId,
-          cwd,
-          sentPromptCount: built.totalUserMessages,
-          sentMessageCount: input.prompt.length,
-          ...(nextFingerprint !== undefined ? { lastUserFingerprint: nextFingerprint } : {}),
-          currentModelId: latestModelId,
-          currentThoughtLevel: latestThoughtLevel,
-          configOptions: latestConfig,
-          legacyModels: session.legacyModels,
-          usesLegacyModelMethod: session.usesLegacyModelMethod,
+          blocks: built.blocks,
+          signal: input.signal,
         })
-      }
+        await this.deps.onAuthStateChange?.(undefined)
 
-      return response
-    } catch (error) {
-      const authMessage = isAuthRequiredError(error)
-      if (authMessage !== undefined) {
-        await this.deps.onAuthStateChange?.({ status: "needs_auth", message: authMessage })
-      }
-      if (error instanceof CancelTimeoutError) {
-        this.primarySessions.delete(input.opencodeSessionId)
-        this.releaseAcpSession(session.acpSessionId)
-        this.subagentMetadata.delete(input.opencodeSessionId)
-        await this.deps.sessionIdCache?.delete(input.opencodeSessionId)
-        this.deps.onSessionRetired?.(input.opencodeSessionId)
-        if (conn.isAlive()) {
-          void conn.context.request("session/close", { sessionId: session.acpSessionId }).catch(() => {})
-        }
-      } else if (!conn.isAlive()) {
-        this.handleProcessDisconnect()
-      } else if (!this.closed) {
-        const current = this.primarySessions.get(input.opencodeSessionId)
-        if (current && current.kind === "prompting" && current.acpSessionId === session.acpSessionId) {
-          this.primarySessions.set(input.opencodeSessionId, {
-            kind: "ready",
+        const latest = this.primarySessions.get(input.opencodeSessionId)
+        const latestConfig =
+          latest && (latest.kind === "prompting" || latest.kind === "ready")
+            ? latest.configOptions
+            : activeConfigOptions
+        const latestModelId =
+          latest && (latest.kind === "prompting" || latest.kind === "ready") ? latest.currentModelId : activeModelId
+        const latestThoughtLevel =
+          latest && (latest.kind === "prompting" || latest.kind === "ready")
+            ? latest.currentThoughtLevel
+            : activeThoughtLevel
+
+        const nextFingerprint = computeUserFingerprint(input.prompt, built.totalUserMessages)
+        if (
+          !this.closed &&
+          latest &&
+          (latest.kind === "prompting" || latest.kind === "ready") &&
+          latest.acpSessionId === session.acpSessionId
+        ) {
+          const completedReady = {
+            kind: "ready" as const,
             acpSessionId: session.acpSessionId,
             cwd,
-            sentPromptCount: session.sentPromptCount,
-            ...(session.sentMessageCount !== undefined ? { sentMessageCount: session.sentMessageCount } : {}),
-            ...(session.lastUserFingerprint !== undefined ? { lastUserFingerprint: session.lastUserFingerprint } : {}),
-            currentModelId: activeModelId,
-            currentThoughtLevel: activeThoughtLevel,
-            configOptions: activeConfigOptions,
+            sentPromptCount: built.totalUserMessages,
+            sentMessageCount: input.prompt.length,
+            ...(nextFingerprint !== undefined ? { lastUserFingerprint: nextFingerprint } : {}),
+            currentModelId: latestModelId,
+            currentThoughtLevel: latestThoughtLevel,
+            ...(activeDefaultThoughtLevel !== undefined ? { defaultThoughtLevel: activeDefaultThoughtLevel } : {}),
+            configOptions: latestConfig,
             legacyModels: session.legacyModels,
             usesLegacyModelMethod: session.usesLegacyModelMethod,
+          }
+          this.primarySessions.set(input.opencodeSessionId, completedReady)
+          this.suspendedSessionStates.set(input.opencodeSessionId, this.toIdleState(completedReady))
+          await this.deps.sessionIdCache?.set(input.opencodeSessionId, session.acpSessionId)
+          await this.deps.sessionStateCache?.set(input.opencodeSessionId, {
+            acpSessionId: session.acpSessionId,
+            sentPromptCount: built.totalUserMessages,
+            sentMessageCount: input.prompt.length,
+            ...(nextFingerprint !== undefined ? { lastUserFingerprint: nextFingerprint } : {}),
           })
         }
+
+        return response
+      } catch (error) {
+        const authMessage = isAuthRequiredError(error)
+        if (authMessage !== undefined) {
+          await this.deps.onAuthStateChange?.({ status: "needs_auth", message: authMessage })
+        }
+        if (error instanceof CancelTimeoutError) {
+          this.primarySessions.delete(input.opencodeSessionId)
+          this.suspendedSessionStates.delete(input.opencodeSessionId)
+          this.releaseAcpSession(session.acpSessionId)
+          this.subagentMetadata.delete(input.opencodeSessionId)
+          await this.deps.sessionIdCache?.delete(input.opencodeSessionId)
+          await this.deps.sessionStateCache?.delete(input.opencodeSessionId)
+          this.deps.onSessionRetired?.(input.opencodeSessionId)
+          if (conn.isAlive()) {
+            void conn.context.request("session/close", { sessionId: session.acpSessionId }).catch(() => {})
+          }
+        } else if (!conn.isAlive()) {
+          this.handleProcessDisconnect()
+        } else if (!this.closed) {
+          const current = this.primarySessions.get(input.opencodeSessionId)
+          if (current && current.kind === "prompting" && current.acpSessionId === session.acpSessionId) {
+            this.primarySessions.set(input.opencodeSessionId, {
+              kind: "ready",
+              acpSessionId: session.acpSessionId,
+              cwd,
+              sentPromptCount: session.sentPromptCount,
+              ...(session.sentMessageCount !== undefined ? { sentMessageCount: session.sentMessageCount } : {}),
+              ...(session.lastUserFingerprint !== undefined
+                ? { lastUserFingerprint: session.lastUserFingerprint }
+                : {}),
+              currentModelId: activeModelId,
+              currentThoughtLevel: activeThoughtLevel,
+              ...(activeDefaultThoughtLevel !== undefined ? { defaultThoughtLevel: activeDefaultThoughtLevel } : {}),
+              configOptions: activeConfigOptions,
+              legacyModels: session.legacyModels,
+              usesLegacyModelMethod: session.usesLegacyModelMethod,
+            })
+          }
+        }
+        throw await enrichProcessCrashError(error, conn)
       }
-      throw await enrichProcessCrashError(error, conn)
+    } finally {
+      this.armConnectionIdleTimer()
     }
   }
 
@@ -2064,7 +2490,7 @@ export class AcpSessionStore {
     if (input.signal?.aborted) {
       return { stopReason: "cancelled" }
     }
-    const cwd = input.cwd ?? this.deps.server.cwd ?? this.deps.defaultCwd
+    const cwd = this.deps.server.cwd ?? input.cwd ?? this.deps.defaultCwd
     let conn: AcpProcessConnection
     try {
       conn = await raceWithAbort(
@@ -2091,6 +2517,7 @@ export class AcpSessionStore {
       throw new Error(`ACP session store for "${this.deps.server.id}" is closed`)
     }
     if (input.signal?.aborted) {
+      this.armConnectionIdleTimer()
       return { stopReason: "cancelled" }
     }
 
@@ -2126,13 +2553,22 @@ export class AcpSessionStore {
         throw new Error("ACP session/new response did not include sessionId")
       }
       acpSessionId = created.sessionId
-      const configOptions = created.configOptions ?? []
+      await raceWithAbort(conn.drainUpdates(acpSessionId), input.signal)
+      const pendingSize = this.takePendingObservedSize(acpSessionId)
+      const drainedConfigs = this.takePendingOpenedConfigs(acpSessionId)
+      const configOptions = drainedConfigs ?? created.configOptions ?? []
       const selection = resolveSessionSelectionState({
         configOptions,
         models: created.models,
         preferredModelConfigId: this.deps.server.modelConfigOptionId,
       })
-      await this.reportDiscoveredModels(selection.discoveredModels)
+      const effectiveOpenedModelId =
+        selection.currentModelId ?? (input.modelId && input.modelId !== "default" ? input.modelId : undefined)
+      await this.reportDiscoveredModels(selection.discoveredModels, {
+        ...(effectiveOpenedModelId !== undefined ? { modelId: effectiveOpenedModelId } : {}),
+        ...(pendingSize !== undefined ? { size: pendingSize } : {}),
+      })
+      this.syncedLiveModels = true
 
       this.acpContexts.set(acpSessionId, {
         sessionId: input.opencodeSessionId,
@@ -2144,7 +2580,8 @@ export class AcpSessionStore {
         return { stopReason: "cancelled" }
       }
 
-      await raceWithAbort(
+      this.pendingObservedSizes.delete(acpSessionId)
+      const selected = await raceWithAbort(
         this.applyModelSelection({
           conn,
           acpSessionId,
@@ -2152,11 +2589,19 @@ export class AcpSessionStore {
           thoughtLevel: input.thoughtLevel,
           currentModelId: selection.currentModelId,
           currentThoughtLevel: selection.currentThoughtLevel,
+          defaultThoughtLevel: selection.currentThoughtLevel,
           configOptions,
           usesLegacyModelMethod: selection.usesLegacyModelMethod,
         }),
         input.signal,
       )
+      await raceWithAbort(conn.drainUpdates(acpSessionId), input.signal)
+      const effectiveModelId =
+        selected.currentModelId ?? (input.modelId && input.modelId !== "default" ? input.modelId : undefined)
+      const selectionObservedSize = this.takePendingObservedSize(acpSessionId)
+      if (selectionObservedSize !== undefined && effectiveModelId) {
+        await this.handleUsageSizeUpdate(effectiveModelId, selectionObservedSize)
+      }
 
       if (input.signal?.aborted) {
         return { stopReason: "cancelled" }
@@ -2174,7 +2619,10 @@ export class AcpSessionStore {
         return { stopReason: "end_turn" }
       }
 
-      this.ephemeralListeners.set(acpSessionId, input.onUpdate)
+      this.ephemeralListeners.set(acpSessionId, {
+        onUpdate: input.onUpdate,
+        ...(effectiveModelId ? { modelId: effectiveModelId } : {}),
+      })
       try {
         const response = await this.requestPromptWithCancelGrace({
           conn,
@@ -2227,6 +2675,7 @@ export class AcpSessionStore {
         }
       }
       this.activeEphemeralTurns = Math.max(0, this.activeEphemeralTurns - 1)
+      this.armConnectionIdleTimer()
     }
   }
 }

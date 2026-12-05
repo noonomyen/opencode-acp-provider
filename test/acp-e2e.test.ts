@@ -5,7 +5,7 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { startAcpProcess, connectAppWithStream } from "../src/acp/process"
+import { startAcpProcess, connectAppWithStream, createSubprocessStream } from "../src/acp/process"
 import { AcpSessionStore, buildPromptBlocks } from "../src/acp/session-store"
 import { AcpLanguageModel } from "../src/aisdk/language-model"
 import { parsePluginConfig, type AcpServerConfig, type ModelConfig } from "../src/config"
@@ -399,7 +399,7 @@ describe("ACP protocol e2e", () => {
     const parts = await readAllParts(streamRes.stream)
 
     expect(loadAttempts).toEqual(["stale-acp-id"])
-    expect(replayedTexts).toEqual(["first", "[Previous Assistant Turn]\nreply", "second"])
+    expect(replayedTexts).toEqual(["first", "[Previous Assistant Turn]\nreply", "[User]\nsecond"])
     expect(parts.some((p) => p.type === "text-delta" && p.delta === "resumed")).toBe(true)
 
     const abortController = new AbortController()
@@ -2240,5 +2240,607 @@ describe("ACP protocol e2e", () => {
       { type: "text", text: '[Tool Output (read): {"type":"text","value":"v"}]' },
       { type: "text", text: "queued-user" },
     ])
+  })
+
+  test("captures usage_update.size during session/new discovery and ephemeral compaction turns", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "acp-discovery-size-"))
+    tempDirs.push(workDir)
+    const server = makeServerConfig(workDir)
+    const discoveredBatches: Array<readonly ModelConfig[]> = []
+
+    const makeAgent = () =>
+      agent({ name: "discovery-size-agent" })
+        .onRequest("initialize", async () => ({
+          protocolVersion: PROTOCOL_VERSION,
+          agentCapabilities: { loadSession: false },
+        }))
+        .onRequest("session/new", async ({ client }) => {
+          await client.notify("session/update", {
+            sessionId: "disc-size-1",
+            update: { sessionUpdate: "usage_update", used: 0, size: 600_000 },
+          })
+          return {
+            sessionId: "disc-size-1",
+            configOptions: [
+              {
+                id: "model",
+                name: "Model",
+                category: "model",
+                type: "select",
+                currentValue: "m-fast",
+                options: [
+                  { value: "m-fast", name: "Fast" },
+                  { value: "m-deep", name: "Deep" },
+                ],
+              },
+            ],
+          }
+        })
+        .onRequest("session/set_config_option", async ({ params }) => ({
+          configOptions: [
+            {
+              id: "model",
+              name: "Model",
+              category: "model",
+              type: "select",
+              currentValue: typeof params.value === "string" ? params.value : "m-deep",
+              options: [
+                { value: "m-fast", name: "Fast" },
+                { value: "m-deep", name: "Deep" },
+              ],
+            },
+          ],
+        }))
+        .onRequest("session/close", async () => ({}))
+        .onRequest("session/prompt", async ({ params, client }) => {
+          await client.notify("session/update", {
+            sessionId: params.sessionId,
+            update: { sessionUpdate: "usage_update", used: 1200, size: 750_000 },
+          })
+          await client.notify("session/update", {
+            sessionId: params.sessionId,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "compacted" } },
+          })
+          return { stopReason: "end_turn" }
+        })
+
+    const store = new AcpSessionStore({
+      server,
+      defaultCwd: workDir,
+      onModelsDiscovered: (models) => {
+        discoveredBatches.push(models)
+      },
+      connectClient: async (app) => {
+        const clientToAgent = new TransformStream<Uint8Array, Uint8Array>()
+        const agentToClient = new TransformStream<Uint8Array, Uint8Array>()
+        const clientStream = ndJsonStream(clientToAgent.writable, agentToClient.readable)
+        const agentStream = ndJsonStream(agentToClient.writable, clientToAgent.readable)
+        void makeAgent().connect(agentStream)
+        return connectAppWithStream(app, clientStream)
+      },
+    })
+    stores.push(store)
+
+    expect(store.hasSyncedLiveModels()).toBe(false)
+    const discovered = await store.discoverModels()
+    expect(store.hasSyncedLiveModels()).toBe(true)
+    expect(discovered.find((m) => m.id === "m-fast")?.contextLimit).toBe(600_000)
+    expect(discoveredBatches[0]?.find((m) => m.id === "m-fast")?.contextLimit).toBe(600_000)
+
+    await store.runPromptTurn({
+      opencodeSessionId: "oc-compact-1",
+      agent: "build",
+      kind: "compaction",
+      modelId: "m-deep",
+      prompt: userPrompt("compact"),
+      onUpdate: () => {},
+    })
+
+    const latestBatch = discoveredBatches[discoveredBatches.length - 1]
+    expect(latestBatch?.find((m) => m.id === "m-fast")?.contextLimit).toBe(600_000)
+    expect(latestBatch?.find((m) => m.id === "m-deep")?.contextLimit).toBe(750_000)
+  })
+
+  test("drains queued usage_update behind slow config_option_update, attributes model switch sizes accurately, and respects force discovery", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "acp-drain-order-"))
+    tempDirs.push(workDir)
+    const server = makeServerConfig(workDir)
+    const discoveredBatches: Array<readonly ModelConfig[]> = []
+    let discoveryNewCount = 0
+
+    const makeAgent = () =>
+      agent({ name: "drain-order-agent" })
+        .onRequest("initialize", async () => ({
+          protocolVersion: PROTOCOL_VERSION,
+          agentCapabilities: { loadSession: true },
+        }))
+        .onRequest("session/new", async ({ client }) => {
+          discoveryNewCount++
+          const sid = `drain-s${discoveryNewCount}`
+          void client.notify("session/update", {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "config_option_update",
+              configOptions: [
+                {
+                  id: "model",
+                  name: "Model",
+                  category: "model",
+                  type: "select",
+                  currentValue: "m-fast",
+                  options: [
+                    { value: "m-fast", name: "Fast" },
+                    { value: "m-deep", name: "Deep" },
+                  ],
+                },
+              ],
+            },
+          })
+          void client.notify("session/update", {
+            sessionId: sid,
+            update: { sessionUpdate: "usage_update", used: 0, size: 600_000 },
+          })
+          return {
+            sessionId: sid,
+            configOptions: [
+              {
+                id: "model",
+                name: "Model",
+                category: "model",
+                type: "select",
+                currentValue: "m-fast",
+                options: [
+                  { value: "m-fast", name: "Fast" },
+                  { value: "m-deep", name: "Deep" },
+                ],
+              },
+            ],
+          }
+        })
+        .onRequest("session/load", async ({ params, client }) => {
+          void client.notify("session/update", {
+            sessionId: params.sessionId,
+            update: { sessionUpdate: "usage_update", used: 100, size: 610_000 },
+          })
+          return {}
+        })
+        .onRequest("session/set_config_option", async ({ params, client }) => {
+          void client.notify("session/update", {
+            sessionId: params.sessionId,
+            update: { sessionUpdate: "usage_update", used: 0, size: 750_000 },
+          })
+          return {
+            configOptions: [
+              {
+                id: "model",
+                name: "Model",
+                category: "model",
+                type: "select",
+                currentValue: typeof params.value === "string" ? params.value : "m-deep",
+                options: [
+                  { value: "m-fast", name: "Fast" },
+                  { value: "m-deep", name: "Deep" },
+                ],
+              },
+            ],
+          }
+        })
+        .onRequest("session/close", async () => ({}))
+        .onRequest("session/prompt", async ({ params, client }) => {
+          await client.notify("session/update", {
+            sessionId: params.sessionId,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } },
+          })
+          return { stopReason: "end_turn" }
+        })
+
+    const store = new AcpSessionStore({
+      server,
+      defaultCwd: workDir,
+      onModelsDiscovered: async (models) => {
+        await new Promise((resolve) => setTimeout(resolve, 15))
+        discoveredBatches.push(models)
+        return models
+      },
+      connectClient: async (app) => {
+        const clientToAgent = new TransformStream<Uint8Array, Uint8Array>()
+        const agentToClient = new TransformStream<Uint8Array, Uint8Array>()
+        const clientStream = ndJsonStream(clientToAgent.writable, agentToClient.readable)
+        const agentStream = ndJsonStream(agentToClient.writable, clientToAgent.readable)
+        void makeAgent().connect(agentStream)
+        return connectAppWithStream(app, clientStream)
+      },
+    })
+    stores.push(store)
+
+    const discovered = await store.discoverModels()
+    expect(discovered.find((m) => m.id === "m-fast")?.contextLimit).toBe(600_000)
+    expect(discovered.some((m) => m.id === "default")).toBe(false)
+
+    await store.runPromptTurn({
+      opencodeSessionId: "oc-switch-drain",
+      agent: "build",
+      kind: "primary",
+      modelId: "m-deep",
+      prompt: userPrompt("switch-now"),
+      onUpdate: () => {},
+    })
+
+    const afterSwitch = discoveredBatches[discoveredBatches.length - 1]
+    expect(afterSwitch?.find((m) => m.id === "m-fast")?.contextLimit).toBe(600_000)
+    expect(afterSwitch?.find((m) => m.id === "m-deep")?.contextLimit).toBe(750_000)
+
+    const countBeforeNonForce = discoveryNewCount
+    await store.discoverModels()
+    expect(discoveryNewCount).toBe(countBeforeNonForce)
+    await store.discoverModels({ force: true })
+    expect(discoveryNewCount).toBe(countBeforeNonForce + 1)
+  })
+
+  test("aborting during model selection returns cancelled and does not wedge ready pendingModelSelection state", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "acp-abort-select-"))
+    tempDirs.push(workDir)
+    const server = makeServerConfig(workDir)
+    const discoveredBatches: Array<readonly ModelConfig[]> = []
+    let releaseSetOption: (() => void) | undefined
+    let markSetOptionEntered: (() => void) | undefined
+    const setOptionStarted = new Promise<void>((resolve) => {
+      markSetOptionEntered = resolve
+    })
+
+    const makeAgent = () =>
+      agent({ name: "abort-select-agent" })
+        .onRequest("initialize", async () => ({
+          protocolVersion: PROTOCOL_VERSION,
+          agentCapabilities: { loadSession: false },
+        }))
+        .onRequest("session/new", async () => ({
+          sessionId: "abort-s1",
+          configOptions: [
+            {
+              id: "model",
+              name: "Model",
+              category: "model",
+              type: "select",
+              currentValue: "m-fast",
+              options: [
+                { value: "m-fast", name: "Fast" },
+                { value: "m-deep", name: "Deep" },
+              ],
+            },
+          ],
+        }))
+        .onRequest("session/set_config_option", async ({ params }) => {
+          markSetOptionEntered?.()
+          await new Promise<void>((resolve) => {
+            releaseSetOption = resolve
+          })
+          return {
+            configOptions: [
+              {
+                id: "model",
+                name: "Model",
+                category: "model",
+                type: "select",
+                currentValue: typeof params.value === "string" ? params.value : "m-deep",
+                options: [
+                  { value: "m-fast", name: "Fast" },
+                  { value: "m-deep", name: "Deep" },
+                ],
+              },
+            ],
+          }
+        })
+        .onRequest("session/prompt", async ({ client }) => {
+          await client.notify("session/update", {
+            sessionId: "abort-s1",
+            update: { sessionUpdate: "usage_update", used: 100, size: 777_000 },
+          })
+          await client.notify("session/update", {
+            sessionId: "abort-s1",
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "recovered" } },
+          })
+          return { stopReason: "end_turn" }
+        })
+
+    const store = new AcpSessionStore({
+      server,
+      defaultCwd: workDir,
+      onModelsDiscovered: (models) => {
+        discoveredBatches.push(models)
+      },
+      connectClient: async (app) => {
+        const clientToAgent = new TransformStream<Uint8Array, Uint8Array>()
+        const agentToClient = new TransformStream<Uint8Array, Uint8Array>()
+        const clientStream = ndJsonStream(clientToAgent.writable, agentToClient.readable)
+        const agentStream = ndJsonStream(agentToClient.writable, clientToAgent.readable)
+        void makeAgent().connect(agentStream)
+        return connectAppWithStream(app, clientStream)
+      },
+    })
+    stores.push(store)
+
+    const abortController = new AbortController()
+    const abortedTurn = store.runPromptTurn({
+      opencodeSessionId: "oc-abort-select",
+      agent: "build",
+      kind: "primary",
+      modelId: "m-deep",
+      prompt: userPrompt("first"),
+      signal: abortController.signal,
+      onUpdate: () => {},
+    })
+
+    await setOptionStarted
+    abortController.abort()
+    const firstResult = await abortedTurn
+    expect(firstResult.stopReason).toBe("cancelled")
+    releaseSetOption?.()
+
+    const recoveredResult = await store.runPromptTurn({
+      opencodeSessionId: "oc-abort-select",
+      agent: "build",
+      kind: "primary",
+      modelId: "m-fast",
+      prompt: userPrompt("second"),
+      onUpdate: () => {},
+    })
+    expect(recoveredResult.stopReason).toBe("end_turn")
+    const latest = discoveredBatches[discoveredBatches.length - 1]
+    expect(latest?.find((m) => m.id === "m-fast")?.contextLimit).toBe(777_000)
+  })
+
+  test("handles variant reset, server.cwd priority, connection idle timeout after errors, cross-provider history, and large stdin backpressure", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "acp-state-misc-"))
+    const subDir = join(workDir, "scoped")
+    const { mkdir } = await import("node:fs/promises")
+    await mkdir(subDir, { recursive: true })
+    tempDirs.push(workDir)
+
+    const scopedCfg = parsePluginConfig({
+      servers: {
+        test: {
+          command: "test-agent",
+          cwd: subDir,
+          idleTimeoutMs: 30,
+        },
+      },
+    }).servers[0]
+    if (!scopedCfg) throw new Error("Expected server config")
+
+    let connectionCount = 0
+    let closeCount = 0
+    let newCount = 0
+    let currentThought = "medium"
+    const configChanges: Array<{ configId: string; value: string }> = []
+    const seenCwds: string[] = []
+
+    const makeAgent = () =>
+      agent({ name: "misc-agent" })
+        .onRequest("initialize", async () => ({
+          protocolVersion: PROTOCOL_VERSION,
+          agentCapabilities: { loadSession: false },
+        }))
+        .onRequest("session/new", async ({ params }) => {
+          newCount++
+          seenCwds.push(params.cwd)
+          currentThought = "medium"
+          return {
+            sessionId: `misc-s${newCount}`,
+            configOptions: [
+              {
+                id: "model",
+                name: "Model",
+                category: "model",
+                type: "select",
+                currentValue: "m1",
+                options: [
+                  { value: "m1", name: "M1" },
+                  { value: "m2", name: "M2" },
+                ],
+              },
+              {
+                id: "thought_level",
+                name: "Thinking",
+                category: "thought_level",
+                type: "select",
+                currentValue: "medium",
+                options: [
+                  { value: "low", name: "Low" },
+                  { value: "medium", name: "Medium" },
+                ],
+              },
+            ],
+          }
+        })
+        .onRequest("session/set_config_option", async ({ params, client }) => {
+          configChanges.push({ configId: params.configId, value: String(params.value) })
+          if (params.configId === "model" && params.value === "m2") {
+            currentThought = "max"
+            await client.notify("session/update", {
+              sessionId: params.sessionId,
+              update: {
+                sessionUpdate: "config_option_update",
+                configOptions: [
+                  {
+                    id: "model",
+                    name: "Model",
+                    category: "model",
+                    type: "select",
+                    currentValue: "m2",
+                    options: [
+                      { value: "m1", name: "M1" },
+                      { value: "m2", name: "M2" },
+                    ],
+                  },
+                  {
+                    id: "thought_level",
+                    name: "Thinking",
+                    category: "thought_level",
+                    type: "select",
+                    currentValue: "medium",
+                    options: [
+                      { value: "medium", name: "Medium" },
+                      { value: "max", name: "Max" },
+                    ],
+                  },
+                ],
+              },
+            })
+            return { configOptions: [] }
+          }
+          if (params.configId === "thought_level") {
+            currentThought = String(params.value)
+          }
+          return {
+            configOptions: [
+              {
+                id: "model",
+                name: "Model",
+                category: "model",
+                type: "select",
+                currentValue: "m2",
+                options: [
+                  { value: "m1", name: "M1" },
+                  { value: "m2", name: "M2" },
+                ],
+              },
+              {
+                id: "thought_level",
+                name: "Thinking",
+                category: "thought_level",
+                type: "select",
+                currentValue: currentThought,
+                options: [
+                  { value: "medium", name: "Medium" },
+                  { value: "max", name: "Max" },
+                ],
+              },
+            ],
+          }
+        })
+        .onRequest("session/close", async () => ({}))
+        .onRequest("session/prompt", async ({ params, client }) => {
+          await client.notify("session/update", {
+            sessionId: params.sessionId,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } },
+          })
+          return { stopReason: "end_turn" }
+        })
+
+    const store = new AcpSessionStore({
+      server: scopedCfg,
+      defaultCwd: workDir,
+      connectClient: async (app) => {
+        connectionCount++
+        const { clientStream, agentStream } = createLoopbackStreams()
+        void makeAgent().connect(agentStream)
+        const handle = await connectAppWithStream(app, clientStream)
+        return {
+          context: handle.context,
+          closed: handle.closed,
+          close: async () => {
+            closeCount++
+            await handle.close()
+          },
+        }
+      },
+    })
+    stores.push(store)
+
+    await store.runPromptTurn({
+      opencodeSessionId: "oc-misc-1",
+      agent: "build",
+      kind: "primary",
+      modelId: "m2",
+      thoughtLevel: "max",
+      cwd: "/tmp/should-be-overridden",
+      prompt: userPrompt("go-max"),
+      onUpdate: () => {},
+    })
+    expect(seenCwds).toEqual([subDir])
+    expect(configChanges).toEqual([
+      { configId: "model", value: "m2" },
+      { configId: "thought_level", value: "max" },
+    ])
+
+    await store.runPromptTurn({
+      opencodeSessionId: "oc-misc-1",
+      agent: "build",
+      kind: "primary",
+      modelId: "m2",
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "go-max" }] },
+        { role: "assistant", content: [{ type: "text", text: "ok" }] },
+        { role: "user", content: [{ type: "text", text: "reset-variant" }] },
+      ],
+      onUpdate: () => {},
+    })
+    expect(configChanges).toEqual([
+      { configId: "model", value: "m2" },
+      { configId: "thought_level", value: "max" },
+      { configId: "thought_level", value: "medium" },
+    ])
+
+    for (let i = 0; i < 40 && closeCount === 0; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    expect(connectionCount).toBe(1)
+    expect(closeCount).toBe(1)
+
+    const crossBlocks = buildPromptBlocks({
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "u1" }] },
+        { role: "assistant", content: [{ type: "text", text: "acp-reply" }] },
+        { role: "user", content: [{ type: "text", text: "u2" }] },
+        {
+          role: "assistant",
+          content: [
+            { type: "tool-call", toolCallId: "ext-1", toolName: "lookup", input: { key: "k" } },
+            { type: "text", text: "other-provider-reply" },
+          ],
+        },
+        { role: "user", content: [{ type: "text", text: "u3" }] },
+      ],
+      sentPromptCount: 1,
+      sentMessageCount: 1,
+      capabilities: { image: false, audio: false, embeddedContext: false },
+      forwardSystemPrompt: false,
+    })
+    expect(crossBlocks.blocks).toEqual([
+      { type: "text", text: "u2" },
+      { type: "text", text: '[Previous Assistant Turn]\n[Tool Call (lookup): {"key":"k"}]\nother-provider-reply' },
+      { type: "text", text: "[User]\nu3" },
+    ])
+
+    const singleModelStore = new AcpSessionStore({
+      server: makeServerConfig(workDir),
+      defaultCwd: workDir,
+      connectClient: async (app) => {
+        const { clientStream, agentStream } = createLoopbackStreams()
+        void agent({ name: "single-model" })
+          .onRequest("initialize", async () => ({
+            protocolVersion: PROTOCOL_VERSION,
+            agentCapabilities: { loadSession: false },
+          }))
+          .onRequest("session/new", async () => ({ sessionId: "single-s1" }))
+          .onRequest("session/close", async () => ({}))
+          .connect(agentStream)
+        return connectAppWithStream(app, clientStream)
+      },
+    })
+    stores.push(singleModelStore)
+    expect(singleModelStore.hasSyncedLiveModels()).toBe(false)
+    await singleModelStore.discoverModels()
+    expect(singleModelStore.hasSyncedLiveModels()).toBe(true)
+
+    const proc = Bun.spawn(["cat"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" })
+    const subStream = createSubprocessStream(proc)
+    const writer = subStream.writable.getWriter()
+    await writer.write({ jsonrpc: "2.0", method: "ping", params: { blob: "a".repeat(96 * 1024) } })
+    proc.kill("SIGKILL")
+    await proc.exited
+    await expect(writer.write({ jsonrpc: "2.0", method: "ping", params: {} })).rejects.toThrow()
+    writer.releaseLock()
   })
 })

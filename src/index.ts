@@ -1,19 +1,24 @@
+import { RequestError } from "@agentclientprotocol/sdk"
 import { Model, Plugin, Provider } from "@opencode/plugin"
 import type { AISDKHooks } from "@opencode/plugin/promise/aisdk"
 import type { Cleanup, Context as PluginContext } from "@opencode/plugin/promise/plugin"
 import type { Registration } from "@opencode/plugin/promise/registration"
-import type { SessionIdle, SessionModelRequest, SessionRetry } from "@opencode/plugin/promise/session"
+import type { SessionIdle, SessionModelRequest, SessionPrompt, SessionRetry } from "@opencode/plugin/promise/session"
 import { Schema } from "effect"
+import { resolve } from "node:path"
 import type { PermissionDecision, PermissionRequestInput } from "./acp/client-handlers"
 import type { ConnectClientApp } from "./acp/process"
 import { AcpSessionStore, type AuthStatusUpdate, type SessionContextInfo } from "./acp/session-store"
 import { AcpLanguageModel } from "./aisdk/language-model"
-import { parsePluginConfig, type ModelConfig } from "./config"
+import { type AcpServerConfig, parsePluginConfig, type ModelConfig } from "./config"
 
 export type PluginRuntimeContext = {
   readonly location: Pick<PluginContext["location"], "directory">
   readonly options: PluginContext["options"]
   readonly storage: Pick<PluginContext["storage"], "get" | "set" | "remove">
+  readonly model?: {
+    readonly default: () => Promise<{ readonly data?: { readonly providerID: string } | null }>
+  }
   readonly provider: Pick<PluginContext["provider"], "transform" | "reload">
   readonly integration: Pick<PluginContext["integration"], "transform" | "connection">
   readonly aisdk: {
@@ -31,7 +36,17 @@ export type PluginRuntimeContext = {
     }
   }
   readonly session: {
+    readonly get: (input: { readonly sessionID: SessionModelRequest["sessionID"] }) => Promise<{
+      readonly model?: {
+        readonly providerID: string
+        readonly id: string
+      }
+    }>
     readonly hook: {
+      (
+        name: "prompt",
+        callback: (input: Pick<SessionPrompt, "sessionID">) => Promise<void> | void,
+      ): Promise<Registration>
       (
         name: "model.request",
         callback: (input: SessionModelRequest) => Promise<void> | void,
@@ -62,6 +77,14 @@ const CachedModelSchema = Schema.Struct({
 const CachedModelsSchema = Schema.Array(CachedModelSchema)
 const decodeCachedModels = Schema.decodeUnknownOption(CachedModelsSchema)
 const decodeString = Schema.decodeUnknownOption(Schema.NonEmptyString)
+
+const PersistedSessionStateSchema = Schema.Struct({
+  acpSessionId: Schema.NonEmptyString,
+  sentPromptCount: Schema.Int,
+  sentMessageCount: Schema.Int,
+  lastUserFingerprint: Schema.optionalKey(Schema.String),
+})
+const decodePersistedSessionState = Schema.decodeUnknownOption(PersistedSessionStateSchema)
 
 const EventEnvelopeSchema = Schema.Struct({
   type: Schema.String,
@@ -121,7 +144,24 @@ function mapPermissionAction(kind: string | undefined): string {
   }
 }
 
+function extractCommandResource(rawInput: unknown): string | undefined {
+  if (typeof rawInput !== "object" || rawInput === null) return undefined
+  if ("command" in rawInput && typeof rawInput.command === "string" && rawInput.command.trim().length > 0) {
+    const base = rawInput.command.trim()
+    if ("args" in rawInput && Array.isArray(rawInput.args)) {
+      const args = rawInput.args.filter((item): item is string => typeof item === "string" && item.length > 0)
+      if (args.length > 0) return `${base} ${args.join(" ")}`
+    }
+    return base
+  }
+  return undefined
+}
+
 function extractPermissionResources(request: PermissionRequestInput, action: string): string[] {
+  if (action === "bash") {
+    const commandResource = extractCommandResource(request.toolCall.rawInput)
+    if (commandResource !== undefined) return [commandResource]
+  }
   const paths = request.toolCall.locations?.map((loc) => loc.path).filter((p) => p.length > 0) ?? []
   if (paths.length > 0) return paths
   if (request.toolCall.title && request.toolCall.title.length > 0) return [request.toolCall.title]
@@ -174,6 +214,63 @@ function toProviderModel(pid: Provider.ID, model: ModelConfig): Model.Info {
   }
 }
 
+function mergeConfiguredAndCachedModels(
+  discovered: readonly ModelConfig[],
+  configuredModels: readonly ModelConfig[],
+  fallbackLists: ReadonlyArray<readonly ModelConfig[]>,
+): ModelConfig[] {
+  const configuredById = new Map<string, ModelConfig>()
+  for (const model of configuredModels) {
+    if (!configuredById.has(model.id)) {
+      configuredById.set(model.id, model)
+    }
+  }
+  const knownLimits = new Map<string, number>()
+  const knownMeta = new Map<string, ModelConfig>()
+  for (const list of [...fallbackLists, configuredModels]) {
+    for (const model of list) {
+      if (model.contextLimit !== undefined && model.contextLimit > 0 && !knownLimits.has(model.id)) {
+        knownLimits.set(model.id, model.contextLimit)
+      }
+      if (!knownMeta.has(model.id)) {
+        knownMeta.set(model.id, model)
+      }
+    }
+  }
+  return discovered.map((model) => {
+    const configured = configuredById.get(model.id)
+    const fallbackMeta = knownMeta.get(model.id)
+    const contextLimit =
+      model.contextLimit !== undefined && model.contextLimit > 0 ? model.contextLimit : knownLimits.get(model.id)
+    const reasoning = model.reasoning ?? configured?.reasoning ?? fallbackMeta?.reasoning
+    const toolCall = model.toolCall ?? configured?.toolCall ?? fallbackMeta?.toolCall
+    const attachment = model.attachment ?? configured?.attachment ?? fallbackMeta?.attachment
+    const name = configured && configured.name !== configured.id ? configured.name : model.name
+    return {
+      ...model,
+      name,
+      ...(reasoning !== undefined ? { reasoning } : {}),
+      ...(toolCall !== undefined ? { toolCall } : {}),
+      ...(attachment !== undefined ? { attachment } : {}),
+      ...(contextLimit !== undefined ? { contextLimit } : {}),
+    }
+  })
+}
+
+type ServerStoreState = {
+  currentModels: readonly ModelConfig[]
+  storageHydrated: boolean
+}
+
+type ServerStoreEntry = {
+  readonly server: AcpServerConfig
+  readonly providerId: string
+  readonly pkgName: string
+  readonly modelsCacheKey: string
+  readonly state: ServerStoreState
+  readonly store: AcpSessionStore
+}
+
 export async function setupAcpProvider(
   ctx: PluginRuntimeContext,
   testDeps?: { readonly connectClient?: ConnectClientApp },
@@ -181,30 +278,93 @@ export async function setupAcpProvider(
   const config = parsePluginConfig(ctx.options)
   if (config.servers.length === 0) return
 
-  const stores = new Map<string, { readonly providerId: string; readonly store: AcpSessionStore }>()
+  const stores = new Map<string, ServerStoreEntry>()
+  const storesByProviderId = new Map<string, ServerStoreEntry>()
   const sessionRefs = new Map<string, BrandedSessionRef>()
   const makeSessionRefKey = (serverId: string, opencodeSessionId: string): string => `${serverId}:${opencodeSessionId}`
   const abortController = new AbortController()
 
-  for (const server of config.servers) {
-    const pkgName = `opencode-acp-provider:${server.id}`
-    const modelsCacheKey = `models:v2:${server.id}`
-
-    let currentModels: readonly ModelConfig[] = server.models
-    let hasCachedModels = false
-    try {
-      const cachedRaw = await ctx.storage.get(modelsCacheKey)
-      const cached = decodeCachedModels(cachedRaw)
-      if (cached._tag === "Some" && cached.value.length > 0) {
-        currentModels = cached.value
-        hasCachedModels = true
+  const recentPermissionGrants = new Map<string, number>()
+  const GRANT_TTL_MS = 60_000
+  const makeGrantKey = (sessionId: string, action: string, resource: string) => `${sessionId}\0${action}\0${resource}`
+  const recordGrants = (sessionId: string, cwd: string, action: string, resources: readonly string[]) => {
+    const expiresAt = Date.now() + GRANT_TTL_MS
+    if (recentPermissionGrants.size > 256) {
+      const now = Date.now()
+      for (const [k, exp] of recentPermissionGrants.entries()) {
+        if (exp <= now) recentPermissionGrants.delete(k)
       }
-    } catch {}
+    }
+    for (const resource of resources) {
+      recentPermissionGrants.set(makeGrantKey(sessionId, action, resource), expiresAt)
+      if (action === "read" || action === "edit") {
+        recentPermissionGrants.set(makeGrantKey(sessionId, action, resolve(cwd, resource)), expiresAt)
+      }
+    }
+  }
+  const consumeGrant = (sessionId: string, cwd: string, action: string, resources: readonly string[]): boolean => {
+    const now = Date.now()
+    for (const resource of resources) {
+      for (const candidate of [resource, resolve(cwd, resource)]) {
+        const key = makeGrantKey(sessionId, action, candidate)
+        const expiresAt = recentPermissionGrants.get(key)
+        if (expiresAt !== undefined && expiresAt > now) {
+          recentPermissionGrants.delete(key)
+          return true
+        }
+      }
+    }
+    return false
+  }
+
+  const hydratedServers = await Promise.all(
+    config.servers.map(async (server) => {
+      const modelsCacheKey = `models:v2:${server.id}`
+      try {
+        const cachedRaw = await ctx.storage.get(modelsCacheKey)
+        const cached = decodeCachedModels(cachedRaw)
+        if (cached._tag === "Some" && cached.value.length > 0) {
+          return {
+            server,
+            modelsCacheKey,
+            initialModels: mergeConfiguredAndCachedModels(cached.value, server.models, []),
+            hasCachedModels: true,
+            storageHydrated: true,
+          }
+        }
+        return {
+          server,
+          modelsCacheKey,
+          initialModels: server.models,
+          hasCachedModels: false,
+          storageHydrated: true,
+        }
+      } catch {
+        return {
+          server,
+          modelsCacheKey,
+          initialModels: server.models,
+          hasCachedModels: false,
+          storageHydrated: false,
+        }
+      }
+    }),
+  )
+
+  const serversToDiscover: AcpSessionStore[] = []
+
+  for (const hydrated of hydratedServers) {
+    const { server, modelsCacheKey } = hydrated
+    const pkgName = `opencode-acp-provider:${server.id}`
+    const state: ServerStoreState = {
+      currentModels: hydrated.initialModels,
+      storageHydrated: hydrated.storageHydrated,
+    }
 
     const store = new AcpSessionStore({
       server,
       defaultCwd: ctx.location.directory,
-      ...(hasCachedModels ? { initialModels: currentModels } : {}),
+      ...(hydrated.hasCachedModels ? { initialModels: hydrated.initialModels } : {}),
       ...(testDeps?.connectClient ? { connectClient: testDeps.connectClient } : {}),
       sessionIdCache: {
         get: async (opencodeSessionId) => {
@@ -223,13 +383,57 @@ export async function setupAcpProvider(
           await ctx.storage.remove(`session:${server.id}:${opencodeSessionId}`).catch(() => {})
         },
       },
+      sessionStateCache: {
+        get: async (opencodeSessionId) => {
+          try {
+            const raw = await ctx.storage.get(`session-state:${server.id}:${opencodeSessionId}`)
+            const decoded = decodePersistedSessionState(raw)
+            return decoded._tag === "Some" ? decoded.value : undefined
+          } catch {
+            return undefined
+          }
+        },
+        set: async (opencodeSessionId, sessionState) => {
+          await ctx.storage
+            .set(`session-state:${server.id}:${opencodeSessionId}`, {
+              acpSessionId: sessionState.acpSessionId,
+              sentPromptCount: sessionState.sentPromptCount,
+              sentMessageCount: sessionState.sentMessageCount,
+              ...(sessionState.lastUserFingerprint !== undefined
+                ? { lastUserFingerprint: sessionState.lastUserFingerprint }
+                : {}),
+            })
+            .catch(() => {})
+        },
+        delete: async (opencodeSessionId) => {
+          await ctx.storage.remove(`session-state:${server.id}:${opencodeSessionId}`).catch(() => {})
+        },
+      },
       onModelsDiscovered: async (discovered) => {
         if (abortController.signal.aborted) return
-        currentModels = discovered
-        await ctx.storage.set(modelsCacheKey, toStorageModelsJson(discovered)).catch(() => {})
-        if (!abortController.signal.aborted) {
-          void ctx.provider.reload().catch(() => {})
+        let persistedFallback: readonly ModelConfig[] = []
+        if (!state.storageHydrated) {
+          try {
+            const existingRaw = await ctx.storage.get(modelsCacheKey)
+            state.storageHydrated = true
+            const decoded = decodeCachedModels(existingRaw)
+            if (decoded._tag === "Some") {
+              persistedFallback = decoded.value
+            }
+          } catch {}
         }
+        const merged = mergeConfiguredAndCachedModels(discovered, server.models, [
+          state.currentModels,
+          persistedFallback,
+        ])
+        state.currentModels = merged
+        if (state.storageHydrated) {
+          await ctx.storage.set(modelsCacheKey, toStorageModelsJson(merged)).catch(() => {})
+        }
+        if (!abortController.signal.aborted) {
+          await ctx.provider.reload().catch(() => {})
+        }
+        return merged
       },
       onSessionSuspended: (opencodeSessionId) => {
         sessionRefs.delete(makeSessionRefKey(server.id, opencodeSessionId))
@@ -252,7 +456,9 @@ export async function setupAcpProvider(
       onPermissionRequest: async (
         request: PermissionRequestInput,
         sessionContext: SessionContextInfo | undefined,
+        signal?: AbortSignal,
       ): Promise<PermissionDecision> => {
+        if (signal?.aborted) return "cancelled"
         if (!sessionContext) return "reject"
         const branded = sessionRefs.get(makeSessionRefKey(server.id, sessionContext.sessionId))
         if (!branded) return "reject"
@@ -271,113 +477,168 @@ export async function setupAcpProvider(
               rawInput: request.toolCall.rawInput,
             },
           })
+          if (signal?.aborted) return "cancelled"
+          recordGrants(sessionContext.sessionId, sessionContext.cwd, action, resources)
           return "allow"
         } catch {
-          return "reject"
+          return signal?.aborted ? "cancelled" : "reject"
+        }
+      },
+      onAuthorizeOperation: async (request, sessionContext) => {
+        if (!sessionContext) {
+          throw new RequestError(-32000, "Missing OpenCode session permission context")
+        }
+        const branded = sessionRefs.get(makeSessionRefKey(server.id, sessionContext.sessionId))
+        if (!branded) {
+          throw new RequestError(-32000, "Permission denied: inactive OpenCode session")
+        }
+        if (consumeGrant(sessionContext.sessionId, sessionContext.cwd, request.action, request.resources)) {
+          return
+        }
+        try {
+          await ctx.permission.assert({
+            sessionID: branded.sessionID,
+            agent: branded.agent,
+            action: request.action,
+            resources: [...request.resources],
+            metadata: {
+              title: request.title,
+              ...(request.rawInput !== undefined ? { rawInput: request.rawInput } : {}),
+            },
+          })
+        } catch {
+          throw new RequestError(-32000, `Permission denied by OpenCode for ${request.action}`)
         }
       },
     })
 
-    stores.set(server.id, { providerId: server.providerId, store })
+    const entry: ServerStoreEntry = {
+      server,
+      providerId: server.providerId,
+      pkgName,
+      modelsCacheKey,
+      state,
+      store,
+    }
+    stores.set(server.id, entry)
+    storesByProviderId.set(server.providerId, entry)
+    if (!hydrated.hasCachedModels) {
+      serversToDiscover.push(store)
+    }
+  }
 
-    await ctx.provider.transform((editor) => {
-      const pid = Provider.ID.make(server.providerId)
-      const models = currentModels.map((model) => toProviderModel(pid, model))
+  await ctx.provider.transform((editor) => {
+    for (const entry of stores.values()) {
+      const pid = Provider.ID.make(entry.providerId)
+      const models = entry.state.currentModels.map((model) => toProviderModel(pid, model))
       editor.add({
         info: {
           id: pid,
-          name: server.name,
+          name: entry.server.name,
           activation: "enabled",
-          package: `aisdk:${pkgName}`,
+          package: `aisdk:${entry.pkgName}`,
         },
         models,
       })
-    })
+    }
+  })
 
-    await ctx.integration.transform((editor) => {
-      editor.update(server.providerId, (integration) => {
-        integration.name = server.name
+  await ctx.integration.transform((editor) => {
+    for (const entry of stores.values()) {
+      editor.update(entry.providerId, (integration) => {
+        integration.name = entry.server.name
       })
       editor.method.update({
-        integrationID: server.providerId,
+        integrationID: entry.providerId,
         method: {
           id: "external",
           type: "external",
-          label: `${server.name} (ACP CLI)`,
+          label: `${entry.server.name} (ACP CLI)`,
         },
       })
-    })
-
-    await ctx.aisdk.hook(
-      "sdk",
-      (event) => {
-        if (event.package !== pkgName) return
-        const defaultThoughtLevel = extractDefaultThoughtLevel(event.options)
-        event.sdk = {
-          languageModel: (modelId: string) =>
-            new AcpLanguageModel({
-              providerId: server.providerId,
-              modelId,
-              store,
-              ...(defaultThoughtLevel !== undefined ? { defaultThoughtLevel } : {}),
-            }),
-        }
-      },
-      { providerID: server.providerId },
-    )
-
-    await ctx.aisdk.hook(
-      "language",
-      (event) => {
-        if (String(event.model.providerID) !== String(server.providerId)) return
-        const defaultThoughtLevel = extractDefaultThoughtLevel(event.options)
-        event.language = new AcpLanguageModel({
-          providerId: server.providerId,
-          modelId: String(event.model.modelID || event.model.id),
-          store,
-          ...(defaultThoughtLevel !== undefined ? { defaultThoughtLevel } : {}),
-        })
-      },
-      { providerID: server.providerId },
-    )
-
-    if (!hasCachedModels) {
-      const refreshModels = async (): Promise<void> => {
-        try {
-          await store.discoverModels()
-        } catch {}
-      }
-      void refreshModels()
     }
+  })
 
-    await ctx.session.hook(
-      "model.request",
-      (event) => {
-        sessionRefs.set(makeSessionRefKey(server.id, String(event.sessionID)), {
-          sessionID: event.sessionID,
-          agent: event.agent,
-        })
-        event.headers["x-opencode-session-id"] = String(event.sessionID)
-        event.headers["x-opencode-agent"] = String(event.agent)
-        event.headers["x-opencode-cwd"] = ctx.location.directory
-        if (event.kind) {
-          event.headers["x-opencode-kind"] = event.kind
-        }
-        if (event.model.variant) {
-          event.headers["x-opencode-variant"] = String(event.model.variant)
-        }
-      },
-      { providerID: server.providerId },
-    )
+  await Promise.all(
+    [...stores.values()].flatMap((entry) => [
+      ctx.aisdk.hook(
+        "sdk",
+        (event) => {
+          if (event.package !== entry.pkgName) return
+          const defaultThoughtLevel = extractDefaultThoughtLevel(event.options)
+          event.sdk = {
+            languageModel: (modelId: string) =>
+              new AcpLanguageModel({
+                providerId: entry.providerId,
+                modelId,
+                store: entry.store,
+                ...(defaultThoughtLevel !== undefined ? { defaultThoughtLevel } : {}),
+              }),
+          }
+        },
+        { providerID: entry.providerId },
+      ),
+      ctx.aisdk.hook(
+        "language",
+        (event) => {
+          if (String(event.model.providerID) !== String(entry.providerId)) return
+          const defaultThoughtLevel = extractDefaultThoughtLevel(event.options)
+          event.language = new AcpLanguageModel({
+            providerId: entry.providerId,
+            modelId: String(event.model.modelID || event.model.id),
+            store: entry.store,
+            ...(defaultThoughtLevel !== undefined ? { defaultThoughtLevel } : {}),
+          })
+        },
+        { providerID: entry.providerId },
+      ),
+      ctx.session.hook(
+        "model.request",
+        (event) => {
+          sessionRefs.set(makeSessionRefKey(entry.server.id, String(event.sessionID)), {
+            sessionID: event.sessionID,
+            agent: event.agent,
+          })
+          event.headers["x-opencode-session-id"] = String(event.sessionID)
+          event.headers["x-opencode-agent"] = String(event.agent)
+          event.headers["x-opencode-cwd"] = ctx.location.directory
+          if (event.kind) {
+            event.headers["x-opencode-kind"] = event.kind
+          }
+          if (event.model.variant) {
+            event.headers["x-opencode-variant"] = String(event.model.variant)
+          }
+        },
+        { providerID: entry.providerId },
+      ),
+      ctx.session.hook(
+        "retry",
+        (event) => {
+          event.decision = { retry: false }
+        },
+        { providerID: entry.providerId },
+      ),
+    ]),
+  )
 
-    await ctx.session.hook(
-      "retry",
-      (event) => {
-        event.decision = { retry: false }
-      },
-      { providerID: server.providerId },
-    )
-  }
+  await ctx.session.hook("prompt", async (event) => {
+    if (abortController.signal.aborted) return
+    let sessionInfo = await ctx.session.get({ sessionID: event.sessionID }).catch(() => undefined)
+    if (sessionInfo === undefined && !abortController.signal.aborted) {
+      sessionInfo = await ctx.session.get({ sessionID: event.sessionID }).catch(() => undefined)
+    }
+    let targetProviderId = sessionInfo?.model ? String(sessionInfo.model.providerID) : undefined
+    if (!targetProviderId && ctx.model && !abortController.signal.aborted) {
+      const defaultModel = await ctx.model.default().catch(() => undefined)
+      targetProviderId = defaultModel?.data?.providerID ? String(defaultModel.data.providerID) : undefined
+    }
+    if (!targetProviderId) return
+    const entry = storesByProviderId.get(targetProviderId)
+    if (!entry || entry.store.hasSyncedLiveModels()) return
+    try {
+      await entry.store.discoverModels({ keepWarm: true })
+    } catch {}
+  })
 
   await ctx.session.hook("experimental.idle", async (event) => {
     if (event.background.length > 0) return
@@ -385,6 +646,10 @@ export async function setupAcpProvider(
       entry.store.scheduleIdleCleanup(event.sessionID)
     }
   })
+
+  for (const store of serversToDiscover) {
+    void store.discoverModels().catch(() => {})
+  }
 
   const subscription = ctx.event.subscribe({
     types: [
@@ -417,15 +682,17 @@ export async function setupAcpProvider(
           const sessionId = extractEventSessionId(event)
           if (!sessionId) continue
           await Promise.all([...stores.values()].map((entry) => entry.store.cancelActiveTurn(sessionId)))
-        } else if (
-          event.type === "credential.updated" ||
-          event.type === "credential.switched" ||
-          event.type === "integration.updated" ||
-          event.type === "config.updated"
-        ) {
+        } else if (event.type === "credential.updated" || event.type === "credential.switched") {
           const integrationId = extractEventIntegrationId(event)
           for (const entry of stores.values()) {
             if (integrationId && entry.providerId !== integrationId) continue
+            void entry.store.discoverModels({ force: true }).catch(() => {})
+          }
+        } else if (event.type === "integration.updated" || event.type === "config.updated") {
+          const integrationId = extractEventIntegrationId(event)
+          for (const entry of stores.values()) {
+            if (integrationId && entry.providerId !== integrationId) continue
+            if (entry.store.hasSyncedLiveModels()) continue
             void entry.store.discoverModels().catch(() => {})
           }
         }

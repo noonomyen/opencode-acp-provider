@@ -4,7 +4,7 @@ import { Agent, Model, Provider } from "@opencode/plugin"
 import type { AISDKHooks } from "@opencode/plugin/promise/aisdk"
 import type { SelectedEvent } from "@opencode/client/promise/api"
 import type { Registration } from "@opencode/plugin/promise/registration"
-import type { SessionIdle, SessionModelRequest, SessionRetry } from "@opencode/plugin/promise/session"
+import type { SessionIdle, SessionModelRequest, SessionPrompt, SessionRetry } from "@opencode/plugin/promise/session"
 import { Schema } from "effect"
 import { afterEach, describe, expect, test } from "bun:test"
 import { mkdtemp, rm } from "node:fs/promises"
@@ -24,6 +24,7 @@ type AisdkHookArgs =
   | ["sdk", SdkHookCb, { readonly providerID?: string }?]
   | ["language", LanguageHookCb, { readonly providerID?: string }?]
 type SessionHookArgs =
+  | ["prompt", (input: Pick<SessionPrompt, "sessionID">) => Promise<void> | void]
   | ["model.request", (input: SessionModelRequest) => Promise<void> | void, { readonly providerID?: string }?]
   | ["retry", (input: SessionRetry) => Promise<void> | void, { readonly providerID?: string }?]
   | ["experimental.idle", (input: SessionIdle) => Promise<void> | void]
@@ -66,8 +67,17 @@ function createHarnessContext(input: {
   readonly options: Record<string, unknown>
   readonly initialStorage?: Record<string, Schema.Json>
   readonly activeConnection?: ActiveConnection
+  readonly sessionModels?: Record<string, { readonly providerID: string; readonly id: string }>
+  readonly defaultModel?: { readonly providerID: string }
+  readonly failStorageGetOnceKeys?: ReadonlySet<string>
+  readonly failStorageGetAlwaysKeys?: ReadonlySet<string>
+  readonly denyPermissionActions?: ReadonlySet<string>
 }) {
   const storageMap = new Map<string, Schema.Json>(Object.entries(input.initialStorage ?? {}))
+  const pendingStorageFailures = new Set(input.failStorageGetOnceKeys ?? [])
+  const alwaysStorageFailures = new Set(input.failStorageGetAlwaysKeys ?? [])
+  const deniedActions = input.denyPermissionActions ?? new Set<string>()
+  const sessionModels = new Map(Object.entries(input.sessionModels ?? {}))
   const providers = new Map<Provider.ID, { info: Provider.Info; models: readonly Model.Info[] }>()
   const integrations = new Map<string, { id: string; name: string }>()
   const providerTransforms: ProviderTransformCb[] = []
@@ -82,10 +92,12 @@ function createHarnessContext(input: {
   let providerReloadCount = 0
 
   const recordedHooks: {
+    prompt: Array<(input: Pick<SessionPrompt, "sessionID">) => Promise<void> | void>
     modelRequest: Array<(input: SessionModelRequest) => Promise<void> | void>
     retry: Array<(input: SessionRetry) => Promise<void> | void>
     idle: Array<(input: SessionIdle) => Promise<void> | void>
   } = {
+    prompt: [],
     modelRequest: [],
     retry: [],
     idle: [],
@@ -135,7 +147,9 @@ function createHarnessContext(input: {
   }
 
   const hookImpl = async (...args: SessionHookArgs): Promise<Registration> => {
-    if (args[0] === "model.request") {
+    if (args[0] === "prompt") {
+      recordedHooks.prompt.push(args[1])
+    } else if (args[0] === "model.request") {
       const cb = args[1]
       const providerID = args[2]?.providerID
       recordedHooks.modelRequest.push((input) => {
@@ -166,13 +180,21 @@ function createHarnessContext(input: {
     location: { directory: TestAbsolutePath.make(input.directory) },
     options: input.options,
     storage: {
-      get: async (key) => storageMap.get(key),
+      get: async (key) => {
+        if (alwaysStorageFailures.has(key) || pendingStorageFailures.delete(key)) {
+          throw new Error(`Transient storage failure for ${key}`)
+        }
+        return storageMap.get(key)
+      },
       set: async (key, value) => {
         storageMap.set(key, value)
       },
       remove: async (key) => {
         storageMap.delete(key)
       },
+    },
+    model: {
+      default: async () => ({ data: input.defaultModel }),
     },
     provider: {
       transform: async (cb) => {
@@ -227,11 +249,27 @@ function createHarnessContext(input: {
       hook: aisdkHookImpl,
     },
     session: {
+      get: async ({ sessionID }) => {
+        const model = sessionModels.get(String(sessionID))
+        return {
+          ...(model
+            ? {
+                model: {
+                  providerID: Provider.ID.make(model.providerID),
+                  id: Model.ID.make(model.id),
+                },
+              }
+            : {}),
+        }
+      },
       hook: hookImpl,
     },
     permission: {
       assert: async (req) => {
         permissionAsserts.push({ action: req.action, resources: req.resources })
+        if (deniedActions.has(req.action)) {
+          throw new Error(`Denied action: ${req.action}`)
+        }
       },
     },
     event: {
@@ -985,5 +1023,445 @@ describe("setupAcpProvider plugin integration", () => {
     )
     expect(harness.storageMap.has("session:alpha:shared-oc-1")).toBe(false)
     expect(harness.storageMap.has("session:beta:shared-oc-1")).toBe(false)
+  })
+
+  test("gates ACP prompts on live config discovery, skips non-ACP sessions, and preserves contextLimit on transient storage failure", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "acp-plugin-prompt-gate-"))
+    tempDirs.push(dir)
+
+    const harness = createHarnessContext({
+      directory: dir,
+      options: {
+        servers: {
+          alpha: {
+            command: "alpha-acp",
+            name: "Agent Alpha",
+          },
+        },
+      },
+      initialStorage: {
+        "models:v2:alpha": [
+          { id: "m-main", name: "Main Model", contextLimit: 600_000 },
+          { id: "m-aux", name: "Aux Model", contextLimit: 512_000 },
+        ],
+      },
+      failStorageGetOnceKeys: new Set(["models:v2:alpha"]),
+    })
+
+    let discoverConnections = 0
+    let promptSessionOpened = false
+    const makeAgent = () =>
+      agent({ name: "gate-test-agent" })
+        .onRequest("initialize", async () => ({
+          protocolVersion: PROTOCOL_VERSION,
+          agentCapabilities: { loadSession: false },
+        }))
+        .onRequest("session/new", async ({ client }) => {
+          await client.notify("session/update", {
+            sessionId: "gate-s1",
+            update: { sessionUpdate: "usage_update", used: 0, size: 600_000 },
+          })
+          return {
+            sessionId: "gate-s1",
+            configOptions: [
+              {
+                id: "model",
+                name: "Model",
+                category: "model",
+                type: "select",
+                currentValue: "m-main",
+                options: [
+                  { value: "m-main", name: "Main Model" },
+                  { value: "m-aux", name: "Aux Model" },
+                ],
+              },
+            ],
+          }
+        })
+        .onRequest("session/close", async () => ({}))
+        .onRequest("session/prompt", async ({ params, client }) => {
+          promptSessionOpened = true
+          await client.notify("session/update", {
+            sessionId: params.sessionId,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } },
+          })
+          return { stopReason: "end_turn" }
+        })
+
+    const cleanup = await setupAcpProvider(harness.ctx, {
+      connectClient: async (app) => {
+        discoverConnections++
+        const clientToAgent = new TransformStream<Uint8Array, Uint8Array>()
+        const agentToClient = new TransformStream<Uint8Array, Uint8Array>()
+        const clientStream = ndJsonStream(clientToAgent.writable, agentToClient.readable)
+        const agentStream = ndJsonStream(agentToClient.writable, clientToAgent.readable)
+        void makeAgent().connect(agentStream)
+        return connectAppWithStream(app, clientStream)
+      },
+    })
+    if (cleanup) cleanups.push(cleanup)
+
+    await waitUntil(() => discoverConnections === 1 && harness.getProviderReloadCount() === 1)
+    const recoveredModels = harness.providers.get(Provider.ID.make("acp:alpha"))?.models ?? []
+    expect(recoveredModels.find((m) => m.id === Model.ID.make("m-main"))?.limit.context).toBe(600_000)
+    expect(recoveredModels.find((m) => m.id === Model.ID.make("m-aux"))?.limit.context).toBe(512_000)
+    expect(harness.storageMap.get("models:v2:alpha")).toEqual([
+      { id: "m-main", name: "Main Model", contextLimit: 600_000 },
+      { id: "m-aux", name: "Aux Model", contextLimit: 512_000 },
+    ])
+
+    const harness2 = createHarnessContext({
+      directory: dir,
+      options: {
+        servers: {
+          alpha: {
+            command: "alpha-acp",
+            name: "Agent Alpha",
+          },
+        },
+      },
+      initialStorage: {
+        "models:v2:alpha": [
+          { id: "m-main", name: "Main Model" },
+          { id: "m-aux", name: "Aux Model" },
+        ],
+      },
+      sessionModels: {
+        "oc-non-acp": { providerID: "anthropic", id: "claude-sonnet" },
+        "oc-acp": { providerID: "acp:alpha", id: "m-main" },
+      },
+      defaultModel: { providerID: "acp:alpha" },
+    })
+
+    let connections2 = 0
+    const cleanup2 = await setupAcpProvider(harness2.ctx, {
+      connectClient: async (app) => {
+        connections2++
+        const clientToAgent = new TransformStream<Uint8Array, Uint8Array>()
+        const agentToClient = new TransformStream<Uint8Array, Uint8Array>()
+        const clientStream = ndJsonStream(clientToAgent.writable, agentToClient.readable)
+        const agentStream = ndJsonStream(agentToClient.writable, clientToAgent.readable)
+        void makeAgent().connect(agentStream)
+        return connectAppWithStream(app, clientStream)
+      },
+    })
+    if (cleanup2) cleanups.push(cleanup2)
+
+    expect(connections2).toBe(0)
+    expect(harness2.getProviderReloadCount()).toBe(0)
+    expect(harness2.providers.get(Provider.ID.make("acp:alpha"))?.models[0]?.limit.context).toBe(200_000)
+
+    for (const hook of harness2.recordedHooks.prompt) {
+      await hook({ sessionID: TestSessionId.make("oc-non-acp") })
+    }
+    expect(connections2).toBe(0)
+
+    for (const hook of harness2.recordedHooks.prompt) {
+      await hook({ sessionID: TestSessionId.make("oc-default-acp") })
+    }
+    expect(connections2).toBe(1)
+    expect(promptSessionOpened).toBe(false)
+    expect(harness2.getProviderReloadCount()).toBe(1)
+    expect(harness2.providers.get(Provider.ID.make("acp:alpha"))?.models[0]?.limit.context).toBe(600_000)
+
+    harness2.pushEvent({
+      id: "ev-int-upd",
+      created: Date.now(),
+      type: "integration.updated",
+      data: {},
+    })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(connections2).toBe(1)
+
+    const warmedModel = harness2.providers.get(Provider.ID.make("acp:alpha"))?.models[0]
+    expect(warmedModel).toBeDefined()
+    if (!warmedModel) return
+    const langEvent2: AISDKHooks["language"] = {
+      model: warmedModel,
+      sdk: {},
+      options: {},
+    }
+    for (const hook of harness2.languageHooks) {
+      await hook(langEvent2)
+    }
+    const headers2: Record<string, string> = {}
+    for (const hook of harness2.recordedHooks.modelRequest) {
+      await hook({
+        sessionID: TestSessionId.make("oc-default-acp"),
+        agent: Agent.ID.make("build"),
+        model: { providerID: Provider.ID.make("acp:alpha"), id: Model.ID.make("m-main") },
+        kind: "primary",
+        headers: headers2,
+      })
+    }
+    if (langEvent2.language) {
+      const warmedRes = await langEvent2.language.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "reuse warm" }] }],
+        headers: headers2,
+      })
+      await readAllParts(warmedRes.stream)
+      expect(connections2).toBe(1)
+    }
+
+    for (const hook of harness2.recordedHooks.prompt) {
+      await hook({ sessionID: TestSessionId.make("oc-acp") })
+    }
+    expect(connections2).toBe(1)
+    expect(harness2.storageMap.get("models:v2:alpha")).toEqual([
+      { id: "m-main", name: "Main Model", contextLimit: 600_000 },
+      { id: "m-aux", name: "Aux Model" },
+    ])
+
+    const harness3 = createHarnessContext({
+      directory: dir,
+      options: {
+        servers: {
+          alpha: {
+            command: "alpha-acp",
+            name: "Agent Alpha",
+          },
+        },
+      },
+      initialStorage: {
+        "models:v2:alpha": [{ id: "m-aux", name: "Aux Model", contextLimit: 512_000 }],
+      },
+      failStorageGetAlwaysKeys: new Set(["models:v2:alpha"]),
+    })
+
+    let connections3 = 0
+    const cleanup3 = await setupAcpProvider(harness3.ctx, {
+      connectClient: async (app) => {
+        connections3++
+        const clientToAgent = new TransformStream<Uint8Array, Uint8Array>()
+        const agentToClient = new TransformStream<Uint8Array, Uint8Array>()
+        const clientStream = ndJsonStream(clientToAgent.writable, agentToClient.readable)
+        const agentStream = ndJsonStream(agentToClient.writable, clientToAgent.readable)
+        void makeAgent().connect(agentStream)
+        return connectAppWithStream(app, clientStream)
+      },
+    })
+    if (cleanup3) cleanups.push(cleanup3)
+
+    await waitUntil(() => connections3 === 1 && harness3.getProviderReloadCount() === 1)
+    expect(harness3.storageMap.get("models:v2:alpha")).toEqual([
+      { id: "m-aux", name: "Aux Model", contextLimit: 512_000 },
+    ])
+  })
+
+  test("preserves user model metadata, enforces fs/bash permissions without double-prompting, and persists sessionStateCache across restart", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "acp-plugin-hardening-"))
+    tempDirs.push(dir)
+
+    const harness = createHarnessContext({
+      directory: dir,
+      options: {
+        servers: {
+          alpha: {
+            command: "alpha-acp",
+            name: "Agent Alpha",
+            models: [
+              {
+                id: "m-main",
+                name: "Custom Main",
+                reasoning: false,
+                toolCall: false,
+                attachment: false,
+                contextLimit: 320_000,
+              },
+            ],
+          },
+        },
+      },
+      denyPermissionActions: new Set(["edit"]),
+    })
+
+    let writeDeniedError = ""
+    const loadedPrompts: Array<readonly string[]> = []
+    let useRestartHandler = false
+    let restartPrompts = 0
+    const makeHardeningAgent = () =>
+      agent({ name: "hardening-agent" })
+        .onRequest("initialize", async () => ({
+          protocolVersion: PROTOCOL_VERSION,
+          agentCapabilities: { loadSession: true },
+        }))
+        .onRequest("session/new", async () => ({
+          sessionId: "h-s1",
+          configOptions: [
+            {
+              id: "model",
+              name: "Model",
+              category: "model",
+              type: "select",
+              currentValue: "m-main",
+              options: [{ value: "m-main", name: "Live Main" }],
+            },
+          ],
+        }))
+        .onRequest("session/load", async ({ params }) => ({
+          sessionId: params.sessionId,
+          configOptions: [
+            {
+              id: "model",
+              name: "Model",
+              category: "model",
+              type: "select",
+              currentValue: "m-main",
+              options: [{ value: "m-main", name: "Live Main" }],
+            },
+          ],
+        }))
+        .onRequest("session/close", async () => ({}))
+        .onRequest("session/prompt", async ({ params, client }) => {
+          loadedPrompts.push(
+            params.prompt.filter((b): b is { type: "text"; text: string } => b.type === "text").map((b) => b.text),
+          )
+          if (useRestartHandler) {
+            restartPrompts++
+            await client.notify("session/update", {
+              sessionId: params.sessionId,
+              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "after-restart" } },
+            })
+            return { stopReason: "end_turn" }
+          }
+          await client.request("session/request_permission", {
+            sessionId: params.sessionId,
+            toolCall: {
+              toolCallId: "perm-bash-1",
+              title: "Run git",
+              kind: "execute",
+              locations: [{ path: dir }],
+              rawInput: { command: "git status" },
+            },
+            options: [{ optionId: "allow", kind: "allow_once", name: "Allow" }],
+          })
+          await client
+            .request("fs/write_text_file", {
+              sessionId: params.sessionId,
+              path: "blocked.txt",
+              content: "nope",
+            })
+            .catch((err) => {
+              writeDeniedError = String(err)
+            })
+          await client.notify("session/update", {
+            sessionId: params.sessionId,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } },
+          })
+          return { stopReason: "end_turn" }
+        })
+
+    const cleanup = await setupAcpProvider(harness.ctx, {
+      connectClient: async (app) => {
+        const { clientStream, agentStream } = (() => {
+          const c2a = new TransformStream<Uint8Array, Uint8Array>()
+          const a2c = new TransformStream<Uint8Array, Uint8Array>()
+          return {
+            clientStream: ndJsonStream(c2a.writable, a2c.readable),
+            agentStream: ndJsonStream(a2c.writable, c2a.readable),
+          }
+        })()
+        void makeHardeningAgent().connect(agentStream)
+        return connectAppWithStream(app, clientStream)
+      },
+    })
+    if (cleanup) cleanups.push(cleanup)
+
+    await waitUntil(() => harness.getProviderReloadCount() === 1)
+    const providerModel = harness.providers.get(Provider.ID.make("acp:alpha"))?.models[0]
+    expect(providerModel?.name).toBe("Custom Main")
+    expect(providerModel?.compatibility?.requireReasoning).toBe(false)
+    expect(providerModel?.capabilities.tools).toBe(false)
+    expect(providerModel?.capabilities.input).toEqual(["text"])
+    expect(providerModel?.limit.context).toBe(320_000)
+    if (!providerModel) return
+
+    const langEvent: AISDKHooks["language"] = { model: providerModel, sdk: {}, options: {} }
+    for (const hook of harness.languageHooks) {
+      await hook(langEvent)
+    }
+    const headers: Record<string, string> = {}
+    const sid = TestSessionId.make("oc-hard-1")
+    for (const hook of harness.recordedHooks.modelRequest) {
+      await hook({
+        sessionID: sid,
+        agent: Agent.ID.make("build"),
+        model: { providerID: Provider.ID.make("acp:alpha"), id: Model.ID.make("m-main") },
+        kind: "primary",
+        headers,
+      })
+    }
+    expect(langEvent.language).toBeDefined()
+    if (!langEvent.language) return
+    const streamRes = await langEvent.language.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "turn-one" }] }],
+      headers,
+    })
+    await readAllParts(streamRes.stream)
+
+    expect(writeDeniedError).toContain("Permission denied")
+    expect(harness.permissionAsserts).toEqual([
+      { action: "bash", resources: ["git status"] },
+      { action: "edit", resources: [join(dir, "blocked.txt")] },
+    ])
+    expect(harness.storageMap.get("session-state:alpha:oc-hard-1")).toMatchObject({
+      acpSessionId: "h-s1",
+      sentPromptCount: 1,
+      sentMessageCount: 1,
+    })
+
+    const initialStorageSnapshot = Object.fromEntries(harness.storageMap.entries())
+    const harnessRestarted = createHarnessContext({
+      directory: dir,
+      options: harness.ctx.options,
+      initialStorage: initialStorageSnapshot,
+    })
+    useRestartHandler = true
+    const cleanup2 = await setupAcpProvider(harnessRestarted.ctx, {
+      connectClient: async (app) => {
+        const c2a = new TransformStream<Uint8Array, Uint8Array>()
+        const a2c = new TransformStream<Uint8Array, Uint8Array>()
+        void makeHardeningAgent().connect(ndJsonStream(a2c.writable, c2a.readable))
+        return connectAppWithStream(app, ndJsonStream(c2a.writable, a2c.readable))
+      },
+    })
+    if (cleanup2) cleanups.push(cleanup2)
+
+    const restartedModel = harnessRestarted.providers.get(Provider.ID.make("acp:alpha"))?.models[0]
+    expect(restartedModel).toBeDefined()
+    if (!restartedModel) return
+    const langEv2: AISDKHooks["language"] = { model: restartedModel, sdk: {}, options: {} }
+    for (const hook of harnessRestarted.languageHooks) {
+      await hook(langEv2)
+    }
+    const headersRestart: Record<string, string> = {}
+    for (const hook of harnessRestarted.recordedHooks.modelRequest) {
+      await hook({
+        sessionID: sid,
+        agent: Agent.ID.make("build"),
+        model: { providerID: Provider.ID.make("acp:alpha"), id: Model.ID.make("m-main") },
+        kind: "primary",
+        headers: headersRestart,
+      })
+    }
+    expect(langEv2.language).toBeDefined()
+    if (!langEv2.language) return
+    const undoRes = await langEv2.language.doStream({
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "turn-one" }] },
+        { role: "assistant", content: [{ type: "text", text: "done" }] },
+        { role: "user", content: [{ type: "text", text: "other-provider-q" }] },
+        { role: "assistant", content: [{ type: "text", text: "other-provider-a" }] },
+        { role: "user", content: [{ type: "text", text: "turn-three" }] },
+      ],
+      headers: headersRestart,
+    })
+    await readAllParts(undoRes.stream)
+    expect(restartPrompts).toBe(1)
+    expect(loadedPrompts.at(-1)).toEqual([
+      "other-provider-q",
+      "[Previous Assistant Turn]\nother-provider-a",
+      "[User]\nturn-three",
+    ])
   })
 })
