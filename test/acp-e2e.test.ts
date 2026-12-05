@@ -420,7 +420,7 @@ describe("ACP protocol e2e", () => {
     expect(cancelledSessions).toEqual(["fresh-acp-1"])
   })
 
-  test("handles history rewind, mid-turn config updates, auth status transitions, image/url blocks, doGenerate rejection, and stream errors", async () => {
+  test("handles history rewind, mid-turn config updates, auth status transitions, image/url blocks, doGenerate, and stream errors", async () => {
     const workDir = await mkdtemp(join(tmpdir(), "acp-edge-"))
     tempDirs.push(workDir)
     const server = makeServerConfig(workDir)
@@ -499,8 +499,6 @@ describe("ACP protocol e2e", () => {
       store,
     })
 
-    await expect(model.doGenerate()).rejects.toThrow("only supports streaming")
-
     const authFailRes = await model.doStream({
       prompt: userPrompt("blocked"),
       headers: { "x-opencode-session-id": "oc-edge" },
@@ -551,6 +549,13 @@ describe("ACP protocol e2e", () => {
     const ephemeralParts = await readAllParts(ephemeralRes.stream)
     expect(ephemeralParts.some((p) => p.type === "text-delta" && p.delta === "edge-ok")).toBe(true)
     expect(newSessionCount).toBe(3)
+
+    const generated = await model.doGenerate({
+      prompt: userPrompt("non-streaming-generate"),
+    })
+    expect(generated.content).toEqual([{ type: "text", text: "edge-ok" }])
+    expect(generated.finishReason).toEqual({ unified: "stop", raw: "end_turn" })
+    expect(newSessionCount).toBe(4)
 
     shouldFailPrompt = true
     const errorRes = await model.doStream({

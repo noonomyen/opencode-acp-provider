@@ -167,6 +167,7 @@ export type SubagentDisplayMetadata = {
 
 export type StreamMapperOptions = {
   readonly turnPrefix?: string
+  readonly scopeToolCallIds?: boolean
   readonly resolveSubagentMetadata?: (sessionId: string) => SubagentDisplayMetadata | undefined
 }
 
@@ -211,7 +212,13 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function hasRealRawInput(rawInput: unknown): boolean {
-  if (rawInput === undefined) return false
+  if (rawInput === undefined || rawInput === null) return false
+  if (typeof rawInput === "string") {
+    return rawInput.trim().length > 0
+  }
+  if (Array.isArray(rawInput)) {
+    return rawInput.length > 0
+  }
   if (isPlainRecord(rawInput)) {
     return Object.keys(rawInput).length > 0
   }
@@ -243,8 +250,9 @@ function toNonNullJsonValue(value: unknown, fallback: string): NonNullable<JSONV
 }
 
 function serializeToolInput(rawInput: unknown): string {
-  if (rawInput === undefined) return "{}"
+  if (rawInput === undefined || rawInput === null) return "{}"
   if (typeof rawInput === "string") {
+    if (rawInput.trim().length === 0) return "{}"
     try {
       JSON.parse(rawInput)
       return rawInput
@@ -364,9 +372,11 @@ function toLanguageModelUsage(snapshot: UsageSnapshot | undefined, contextUsed?:
     const outputSum = outputTotal ?? 0
     const exclusiveTotal = rawInput + extraCache + outputSum
     const inclusiveTotal = rawInput + outputSum
+    const referenceTotal =
+      totalTokens !== undefined ? totalTokens : contextUsed !== undefined && contextUsed > 0 ? contextUsed : undefined
     const isExclusive =
-      totalTokens !== undefined
-        ? Math.abs(exclusiveTotal - totalTokens) < Math.abs(inclusiveTotal - totalTokens)
+      referenceTotal !== undefined
+        ? Math.abs(exclusiveTotal - referenceTotal) < Math.abs(inclusiveTotal - referenceTotal)
         : rawInput < extraCache
     if (isExclusive) {
       inputTotal = rawInput + extraCache
@@ -376,7 +386,7 @@ function toLanguageModelUsage(snapshot: UsageSnapshot | undefined, contextUsed?:
 
   const reportedTotal = (inputTotal ?? 0) + (outputTotal ?? 0)
   if (contextUsed !== undefined && contextUsed > 0 && reportedTotal > contextUsed) {
-    const cappedOutput = outputTotal !== undefined ? Math.min(outputTotal, contextUsed) : undefined
+    const cappedOutput = outputTotal !== undefined ? scalePortion(outputTotal, contextUsed, reportedTotal) : undefined
     const targetInput = Math.max(0, contextUsed - (cappedOutput ?? 0))
     const originalInput = inputTotal ?? 0
 
@@ -416,6 +426,7 @@ function toLanguageModelUsage(snapshot: UsageSnapshot | undefined, contextUsed?:
 
 export class StreamMapper {
   private readonly turnPrefix: string
+  private readonly scopeToolCallIds: boolean
   private readonly resolveSubagentMetadata: ((sessionId: string) => SubagentDisplayMetadata | undefined) | undefined
   private openTextId: string | undefined
   private openReasoningId: string | undefined
@@ -431,6 +442,7 @@ export class StreamMapper {
 
   constructor(options?: StreamMapperOptions) {
     this.turnPrefix = options?.turnPrefix ?? crypto.randomUUID().slice(0, 8)
+    this.scopeToolCallIds = options?.scopeToolCallIds ?? false
     this.resolveSubagentMetadata = options?.resolveSubagentMetadata
   }
 
@@ -525,7 +537,8 @@ export class StreamMapper {
     ) {
       this.closeOpenText(parts)
       this.closeOpenReasoning(parts)
-      this.applyToolUpdate(update, parts, update.toolCallId, undefined)
+      const scopedToolId = this.scopeToolCallIds ? `${this.turnPrefix}:${update.toolCallId}` : update.toolCallId
+      this.applyToolUpdate(update, parts, scopedToolId, undefined)
       return parts
     }
 
@@ -602,6 +615,7 @@ export class StreamMapper {
           providerExecuted: true,
         })
       }
+      this.emitFallbackToolResult(state, parts, stopReason ?? "interrupted", false)
     }
 
     for (const tracker of this.subagents.values()) {
@@ -641,6 +655,7 @@ export class StreamMapper {
         state.endedInput = true
         parts.push({ type: "tool-input-end", id: state.toolCallId })
       }
+      this.emitFallbackToolResult(state, parts, "interrupted", true)
     }
 
     for (const tracker of this.subagents.values()) {
@@ -653,6 +668,32 @@ export class StreamMapper {
     }
 
     return parts
+  }
+
+  private emitFallbackToolResult(
+    state: ToolCallState,
+    parts: LanguageModelV3StreamPart[],
+    fallbackStatus: string,
+    forceError: boolean,
+  ): void {
+    if (!state.emittedCall || state.emittedResult) return
+    state.emittedResult = true
+    const rawResult =
+      state.rawOutput !== undefined ? state.rawOutput : (state.contentText ?? { status: fallbackStatus })
+    const isError =
+      forceError ||
+      state.status === "failed" ||
+      fallbackStatus === "cancelled" ||
+      fallbackStatus === "error" ||
+      fallbackStatus === "refusal" ||
+      fallbackStatus === "interrupted"
+    parts.push({
+      type: "tool-result",
+      toolCallId: state.toolCallId,
+      toolName: state.toolName,
+      result: toNonNullJsonValue(rawResult, fallbackStatus),
+      ...(isError ? { isError: true } : {}),
+    })
   }
 
   private getSubagentCallId(tracker: SubagentTracker): string {

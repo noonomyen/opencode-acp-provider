@@ -716,4 +716,99 @@ describe("StreamMapper", () => {
       },
     })
   })
+
+  test("defers empty/null rawInput, emits fallback tool-results, scopes toolCallIds, and scales high multi-step output usage", () => {
+    const mapper = new StreamMapper({ turnPrefix: "turn-9", scopeToolCallIds: true })
+
+    const deferredParts = mapper.push({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_1",
+      title: "edit",
+      status: "in_progress",
+      rawInput: null,
+    })
+    expect(deferredParts).toEqual([
+      { type: "tool-input-start", id: "turn-9:call_1", toolName: "edit", providerExecuted: true },
+    ])
+
+    const emptyStrParts = mapper.push({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "call_1",
+      rawInput: "",
+    })
+    expect(emptyStrParts).toEqual([])
+
+    const readyParts = mapper.push({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "call_1",
+      rawInput: { path: "a.ts" },
+    })
+    expect(readyParts.some((p) => p.type === "tool-call" && p.toolCallId === "turn-9:call_1")).toBe(true)
+
+    const finishParts = mapper.finish("cancelled")
+    expect(finishParts).toEqual([
+      {
+        type: "tool-result",
+        toolCallId: "turn-9:call_1",
+        toolName: "edit",
+        result: { status: "cancelled" },
+        isError: true,
+      },
+      {
+        type: "finish",
+        finishReason: { unified: "other", raw: "cancelled" },
+        usage: {
+          inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
+          outputTokens: { total: undefined, text: undefined, reasoning: undefined },
+        },
+      },
+    ])
+
+    const flushMapper = new StreamMapper({ turnPrefix: "turn-10", scopeToolCallIds: true })
+    flushMapper.push({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_1",
+      title: "grep",
+      status: "in_progress",
+      rawInput: { pattern: "x" },
+    })
+    expect(flushMapper.flush()).toEqual([
+      {
+        type: "tool-result",
+        toolCallId: "turn-10:call_1",
+        toolName: "grep",
+        result: { status: "interrupted" },
+        isError: true,
+      },
+    ])
+
+    const usageMapper = new StreamMapper()
+    usageMapper.push({ sessionUpdate: "usage_update", used: 10_000, size: 200_000 })
+    const usageFinish = usageMapper.finish("end_turn", {
+      inputTokens: 40_000,
+      cachedReadTokens: 20_000,
+      outputTokens: 20_000,
+    })
+    const last = usageFinish[0]
+    expect(last?.type).toBe("finish")
+    if (last?.type === "finish") {
+      expect((last.usage.inputTokens.total ?? 0) > 0).toBe(true)
+      expect((last.usage.inputTokens.total ?? 0) + (last.usage.outputTokens.total ?? 0)).toBe(10_000)
+    }
+
+    const exclNoTotalMapper = new StreamMapper()
+    exclNoTotalMapper.push({ sessionUpdate: "usage_update", used: 10_000, size: 200_000 })
+    const exclFinish = exclNoTotalMapper.finish("end_turn", {
+      inputTokens: 6_000,
+      cachedReadTokens: 3_500,
+      outputTokens: 500,
+    })
+    const exclPart = exclFinish[0]
+    expect(exclPart?.type).toBe("finish")
+    if (exclPart?.type === "finish") {
+      expect(exclPart.usage.inputTokens.total).toBe(9_500)
+      expect(exclPart.usage.inputTokens.noCache).toBe(6_000)
+      expect(exclPart.usage.inputTokens.cacheRead).toBe(3_500)
+    }
+  })
 })

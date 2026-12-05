@@ -1,8 +1,13 @@
 import type {
   LanguageModelV3,
   LanguageModelV3CallOptions,
+  LanguageModelV3Content,
+  LanguageModelV3FinishReason,
+  LanguageModelV3GenerateResult,
   LanguageModelV3StreamPart,
   LanguageModelV3StreamResult,
+  LanguageModelV3Usage,
+  SharedV3Warning,
 } from "@ai-sdk/provider"
 import type { AcpSessionStore, PromptTurnInput } from "../acp/session-store"
 import { StreamMapper } from "./stream-mapper"
@@ -71,8 +76,85 @@ export class AcpLanguageModel implements LanguageModelV3 {
     this.modelId = config.modelId
   }
 
-  async doGenerate(): Promise<never> {
-    throw new Error(`Provider "${this.provider}" only supports streaming via doStream()`)
+  async doGenerate(options: LanguageModelV3CallOptions): Promise<LanguageModelV3GenerateResult> {
+    const { stream, request, response } = await this.doStream(options)
+    const reader = stream.getReader()
+    const content: LanguageModelV3Content[] = []
+    const textBuffers = new Map<string, string>()
+    const reasoningBuffers = new Map<string, string>()
+    let warnings: SharedV3Warning[] = []
+    let finishReason: LanguageModelV3FinishReason = { unified: "other", raw: undefined }
+    let usage: LanguageModelV3Usage = {
+      inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
+      outputTokens: { total: undefined, text: undefined, reasoning: undefined },
+    }
+
+    try {
+      while (true) {
+        const { value, done } = await reader.read()
+        if (done) break
+        if (!value) continue
+
+        switch (value.type) {
+          case "stream-start":
+            warnings = value.warnings
+            break
+          case "text-start":
+            textBuffers.set(value.id, "")
+            break
+          case "text-delta":
+            textBuffers.set(value.id, (textBuffers.get(value.id) ?? "") + value.delta)
+            break
+          case "text-end": {
+            const text = textBuffers.get(value.id) ?? ""
+            textBuffers.delete(value.id)
+            content.push({ type: "text", text })
+            break
+          }
+          case "reasoning-start":
+            reasoningBuffers.set(value.id, "")
+            break
+          case "reasoning-delta":
+            reasoningBuffers.set(value.id, (reasoningBuffers.get(value.id) ?? "") + value.delta)
+            break
+          case "reasoning-end": {
+            const text = reasoningBuffers.get(value.id) ?? ""
+            reasoningBuffers.delete(value.id)
+            content.push({ type: "reasoning", text })
+            break
+          }
+          case "tool-call":
+            content.push(value)
+            break
+          case "tool-result":
+            content.push(value)
+            break
+          case "file":
+            content.push(value)
+            break
+          case "source":
+            content.push(value)
+            break
+          case "finish":
+            finishReason = value.finishReason
+            usage = value.usage
+            break
+          case "error":
+            throw value.error instanceof Error ? value.error : new Error(String(value.error))
+        }
+      }
+    } finally {
+      reader.releaseLock()
+    }
+
+    return {
+      content,
+      finishReason,
+      usage,
+      warnings,
+      ...(request ? { request } : {}),
+      ...(response ? { response } : {}),
+    }
   }
 
   async doStream(options: LanguageModelV3CallOptions): Promise<LanguageModelV3StreamResult> {
@@ -96,6 +178,7 @@ export class AcpLanguageModel implements LanguageModelV3 {
 
     const mapper = new StreamMapper({
       turnPrefix: crypto.randomUUID().slice(0, 8),
+      scopeToolCallIds: true,
       resolveSubagentMetadata: (childSessionId) =>
         this.config.store.getSubagentMetadata(opencodeSessionId, childSessionId),
     })
