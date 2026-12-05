@@ -4,23 +4,29 @@ OpenCode v2 provider plugin that exposes Agent Client Protocol (ACP) CLI agents 
 
 ## Install
 
-Install dependencies with Bun and build the plugin:
+Install directly from a Git repository with OpenCode v2:
+
+```sh
+opencode plugin add git+https://github.com/noonomyen/opencode-acp-provider.git
+```
+
+Or install dependencies locally with Bun and run checks/bundle:
 
 ```sh
 bun install
 bun run typecheck
-bun run build
+bun run bundle
 ```
 
 ## Configure OpenCode
 
-Add `opencode-acp-provider` under `plugins` in `opencode.jsonc`:
+Add `opencode-acp-provider` under `plugins` in `opencode.jsonc` (using the installed package name or a `git+https://` / local `file://` path):
 
 ```jsonc
 {
 	"plugins": [
 		{
-			"package": "/path/to/opencode-acp-client",
+			"package": "git+https://github.com/noonomyen/opencode-acp-provider.git",
 			"options": {
 				"defaultStripEnv": ["MISTRAL_API_KEY"],
 				"servers": {

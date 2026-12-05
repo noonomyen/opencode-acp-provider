@@ -49,7 +49,7 @@ async function ensureDockerReady(): Promise<void> {
 
 async function main(): Promise<void> {
   if (!existsSync(join(REPO_ROOT, "dist/index.js"))) {
-    throw new Error("Built dist/index.js not found; run bun run build first")
+    throw new Error("Built dist/index.js not found; run bun run bundle first")
   }
 
   const opencodeBin = findOpenCodeMuslBinary()
