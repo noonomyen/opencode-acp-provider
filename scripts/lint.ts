@@ -26,11 +26,122 @@ function collectTsFiles(dir: string): string[] {
   return results.sort()
 }
 
-function stripStringLiterals(line: string): string {
-  return line
-    .replace(/"(?:\\.|[^"\\])*"/g, '""')
-    .replace(/'(?:\\.|[^'\\])*'/g, "''")
-    .replace(/`(?:\\.|[^`\\])*`/g, "``")
+function stripLiteralsForCommentCheck(
+  line: string,
+  prevState: { readonly inBlockComment: boolean; readonly inTemplate: boolean },
+): {
+  readonly codeOnly: string
+  readonly startsWithLeadingStar: boolean
+  readonly inBlockComment: boolean
+  readonly inTemplate: boolean
+} {
+  let codeOnly = ""
+  let inSingle = false
+  let inDouble = false
+  let inTemplate = prevState.inTemplate
+  let inRegex = false
+  let inRegexClass = false
+  let escaped = false
+  let block = prevState.inBlockComment
+  let leadingStar = false
+  let seenNonSpace = false
+
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i] ?? ""
+    const next = line[i + 1] ?? ""
+
+    if (block) {
+      if (!seenNonSpace && ch !== " " && ch !== "\t") {
+        seenNonSpace = true
+        if (ch === "*") leadingStar = true
+      }
+      if (ch === "*" && next === "/") {
+        block = false
+        codeOnly += "  "
+        i++
+      }
+      continue
+    }
+
+    if (!seenNonSpace && ch !== " " && ch !== "\t") {
+      seenNonSpace = true
+      if (ch === "*") leadingStar = true
+    }
+
+    if (escaped) {
+      escaped = false
+      continue
+    }
+
+    if (inSingle) {
+      if (ch === "\\") escaped = true
+      else if (ch === "'") inSingle = false
+      continue
+    }
+
+    if (inDouble) {
+      if (ch === "\\") escaped = true
+      else if (ch === '"') inDouble = false
+      continue
+    }
+
+    if (inTemplate) {
+      if (ch === "\\") escaped = true
+      else if (ch === "`") inTemplate = false
+      continue
+    }
+
+    if (inRegex) {
+      if (ch === "\\") escaped = true
+      else if (ch === "[") inRegexClass = true
+      else if (ch === "]" && inRegexClass) inRegexClass = false
+      else if (ch === "/" && !inRegexClass) inRegex = false
+      continue
+    }
+
+    if (ch === "'") {
+      inSingle = true
+      codeOnly += "''"
+      continue
+    }
+    if (ch === '"') {
+      inDouble = true
+      codeOnly += '""'
+      continue
+    }
+    if (ch === "`") {
+      inTemplate = true
+      codeOnly += "``"
+      continue
+    }
+    if (ch === "/" && next === "/") {
+      codeOnly += "//"
+      break
+    }
+    if (ch === "/" && next === "*") {
+      block = true
+      codeOnly += "/*"
+      i++
+      continue
+    }
+    if (ch === "/") {
+      const trimmedBefore = codeOnly.trimEnd()
+      const last = trimmedBefore[trimmedBefore.length - 1]
+      const canStartRegex =
+        last === undefined ||
+        "(=[,:!&|?{};~+-*%^<>".includes(last) ||
+        /\b(?:return|throw|case|in|of|typeof|void|delete|await|yield)$/.test(trimmedBefore)
+      if (canStartRegex) {
+        inRegex = true
+        codeOnly += "REGEX"
+        continue
+      }
+    }
+
+    codeOnly += ch
+  }
+
+  return { codeOnly, startsWithLeadingStar: leadingStar, inBlockComment: block, inTemplate }
 }
 
 function checkTextFile(filePath: string, findings: Finding[]): void {
@@ -48,18 +159,19 @@ function checkTsFile(filePath: string, findings: Finding[]): void {
   checkTextFile(filePath, findings)
   const rel = relative(ROOT, filePath)
   const lines = readFileSync(filePath, "utf8").split("\n")
+  let scanState = { inBlockComment: false, inTemplate: false }
 
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i] ?? ""
     const trimmed = raw.trim()
-    const codeOnly = stripStringLiterals(raw)
+    const scanned = stripLiteralsForCommentCheck(raw, scanState)
+    const wasInBlock = scanState.inBlockComment
+    scanState = { inBlockComment: scanned.inBlockComment, inTemplate: scanned.inTemplate }
 
     if (
-      /^\s*\/\//.test(raw) ||
-      /^\s*\/\*/.test(raw) ||
-      /^\s*\*/.test(raw) ||
-      /(^|\s)\/\//.test(codeOnly) ||
-      /\/\*/.test(codeOnly)
+      /(^|\s)\/\//.test(scanned.codeOnly) ||
+      /\/\*/.test(scanned.codeOnly) ||
+      (wasInBlock && scanned.startsWithLeadingStar)
     ) {
       findings.push({ file: rel, line: i + 1, rule: "no-comments", text: trimmed })
     }
