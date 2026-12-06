@@ -75,6 +75,7 @@ export type PromptTurnInput = {
 export type PromptTurnResult = {
   readonly stopReason: string
   readonly usage?: UsageSnapshot
+  readonly steered?: boolean
 }
 
 export type SessionIdCache = {
@@ -1099,7 +1100,7 @@ export class AcpSessionStore {
     if (this.servingMessageIds.get(event.sessionID)?.has(event.inboxID)) return
 
     const control = this.activeTurnControls.get(event.sessionID)
-    if (!control || control.steered) return
+    if (!control || control.steered || control.permissionAbort.signal.aborted) return
 
     if (control.phase === "prompting" && control.acceptedUpdate) {
       this.dispatchSteerCancel(control)
@@ -1109,7 +1110,13 @@ export class AcpSessionStore {
   }
 
   private dispatchSteerCancel(control: ActiveTurnControl): void {
-    if (control.steered || control.phase !== "prompting" || !control.acceptedUpdate || !control.acpSessionId) {
+    if (
+      control.steered ||
+      control.permissionAbort.signal.aborted ||
+      control.phase !== "prompting" ||
+      !control.acceptedUpdate ||
+      !control.acpSessionId
+    ) {
       return
     }
     control.steered = true
@@ -1154,7 +1161,10 @@ export class AcpSessionStore {
 
   async cancelActiveTurn(opencodeSessionId: string): Promise<void> {
     const control = this.activeTurnControls.get(opencodeSessionId)
-    control?.permissionAbort.abort()
+    if (control) {
+      control.deferredSteers.clear()
+      control.permissionAbort.abort()
+    }
     if (control?.phase === "prompting") return
     const state = this.primarySessions.get(opencodeSessionId)
     if (state?.kind !== "prompting") return
@@ -1165,7 +1175,11 @@ export class AcpSessionStore {
 
   async retire(opencodeSessionId: string): Promise<void> {
     this.clearIdleTimer(opencodeSessionId)
-    this.activeTurnControls.get(opencodeSessionId)?.permissionAbort.abort()
+    const control = this.activeTurnControls.get(opencodeSessionId)
+    if (control) {
+      control.deferredSteers.clear()
+      control.permissionAbort.abort()
+    }
     this.servingMessageIds.delete(opencodeSessionId)
     this.servingMessageEpochs.delete(opencodeSessionId)
     this.inboxItemTypes.delete(opencodeSessionId)
@@ -2323,6 +2337,23 @@ export class AcpSessionStore {
     }
   }
 
+  private async discardPrimarySession(
+    conn: AcpProcessConnection,
+    opencodeSessionId: string,
+    acpSessionId: string,
+  ): Promise<void> {
+    this.primarySessions.delete(opencodeSessionId)
+    this.suspendedSessionStates.delete(opencodeSessionId)
+    this.releaseAcpSession(acpSessionId)
+    this.subagentMetadata.delete(opencodeSessionId)
+    await this.deps.sessionIdCache?.delete(opencodeSessionId)
+    await this.deps.sessionStateCache?.delete(opencodeSessionId)
+    this.deps.onSessionRetired?.(opencodeSessionId)
+    if (conn.isAlive()) {
+      void conn.context.request("session/close", { sessionId: acpSessionId }).catch(() => {})
+    }
+  }
+
   private async executePrimaryTurn(input: PromptTurnInput): Promise<PromptTurnResult> {
     if (input.signal?.aborted) {
       return { stopReason: "cancelled" }
@@ -2338,6 +2369,7 @@ export class AcpSessionStore {
     this.activeTurnControls.set(input.opencodeSessionId, turnControl)
     const turnSignal = turnControl.permissionAbort.signal
     const onInputAbort = () => {
+      turnControl.deferredSteers.clear()
       turnControl.permissionAbort.abort()
     }
     input.signal?.addEventListener("abort", onInputAbort, { once: true })
@@ -2641,30 +2673,22 @@ export class AcpSessionStore {
           })
         }
 
-        return response
+        return turnControl.steered ? { ...response, steered: true } : response
       } catch (error) {
         const authMessage = isAuthRequiredError(error)
         if (authMessage !== undefined) {
           await this.deps.onAuthStateChange?.({ status: "needs_auth", message: authMessage })
         }
         if (error instanceof CancelTimeoutError) {
-          this.primarySessions.delete(input.opencodeSessionId)
-          this.suspendedSessionStates.delete(input.opencodeSessionId)
-          this.releaseAcpSession(session.acpSessionId)
-          this.subagentMetadata.delete(input.opencodeSessionId)
-          await this.deps.sessionIdCache?.delete(input.opencodeSessionId)
-          await this.deps.sessionStateCache?.delete(input.opencodeSessionId)
-          this.deps.onSessionRetired?.(input.opencodeSessionId)
-          if (conn.isAlive()) {
-            void conn.context.request("session/close", { sessionId: session.acpSessionId }).catch(() => {})
-          }
+          await this.discardPrimarySession(conn, input.opencodeSessionId, session.acpSessionId)
         } else if (!conn.isAlive()) {
           this.handleProcessDisconnect()
         } else if (!this.closed) {
           const current = this.primarySessions.get(input.opencodeSessionId)
           if (current && current.kind === "prompting" && current.acpSessionId === session.acpSessionId) {
-            if (turnSignal.aborted && !this.closed) {
-              return { stopReason: "cancelled" }
+            if (turnSignal.aborted && authMessage === undefined && !this.closed) {
+              await this.discardPrimarySession(conn, input.opencodeSessionId, session.acpSessionId)
+              return turnControl.steered ? { stopReason: "cancelled", steered: true } : { stopReason: "cancelled" }
             }
 
             this.primarySessions.set(input.opencodeSessionId, {

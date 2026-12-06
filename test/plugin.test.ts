@@ -19,6 +19,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { connectAppWithStream } from "../src/acp/process"
 import { AcpSessionStore } from "../src/acp/session-store"
+import { AcpLanguageModel } from "../src/aisdk/language-model"
 import { parsePluginConfig } from "../src/config"
 import { resolveLatestStore } from "../src/generation-router"
 import defaultPlugin, { setupAcpProvider, type PluginRuntimeContext } from "../src/index"
@@ -2241,6 +2242,10 @@ describe("setupAcpProvider plugin integration", () => {
     const turn1Parts = await readAllParts(turn1Stream.stream)
     expect(firstTurnCancelled).toBe(true)
     expect(turn1Parts.some((p) => p.type === "finish")).toBe(true)
+    expect(turn1Parts.find((p) => p.type === "finish")).toMatchObject({
+      type: "finish",
+      finishReason: { unified: "stop", raw: "cancelled" },
+    })
 
     const turn2Stream = await lm.doStream({
       prompt: [
@@ -2296,6 +2301,10 @@ describe("setupAcpProvider plugin integration", () => {
     expect(promotingTurnCancelled).toBe(true)
     expect(turn3Parts.some((p) => p.type === "error")).toBe(false)
     expect(turn3Parts.some((p) => p.type === "finish")).toBe(true)
+    expect(turn3Parts.find((p) => p.type === "finish")).toMatchObject({
+      type: "finish",
+      finishReason: { unified: "stop", raw: "cancelled" },
+    })
 
     enterTurn4Gate = true
     const turn4StreamPromise = lm.doStream({
@@ -2571,6 +2580,7 @@ describe("setupAcpProvider plugin integration", () => {
       await store.cancelActiveTurn("oc-shared")
       const primaryResult = await primaryPromise
       expect(primaryResult.stopReason).toBe("cancelled")
+      expect(primaryResult.steered).toBeUndefined()
       expect(primaryCancelled).toBe(true)
 
       releaseEphAuth?.()
@@ -2595,6 +2605,203 @@ describe("setupAcpProvider plugin integration", () => {
       releaseConfig?.()
       releasePrimary?.()
       releaseEphAuth?.()
+      await store.closeAll()
+    }
+  })
+
+  test("handles steer with abortSignal race, natural end_turn race, and non--32800 prompt errors without wedging primarySessions", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "opencode-acp-steer-edge-"))
+    tempDirs.push(dir)
+
+    const cfg = parsePluginConfig({
+      servers: { alpha: { command: "alpha-acp", name: "Alpha", models: ["m1"] } },
+    })
+    const server = cfg.servers[0]
+    expect(server).toBeDefined()
+    if (!server) return
+
+    let sessionSeq = 0
+    let turnSeq = 0
+    const closedSessions: string[] = []
+    const retiredSessions: string[] = []
+    let releaseRaceTurn: (() => void) | undefined
+    let releaseErrTurn: (() => void) | undefined
+    let mode: "abort-race" | "end-turn-race" | "non-32800-err" | "recovery" = "abort-race"
+
+    const app = agent({ name: "steer-edge-agent" })
+      .onRequest("initialize", async () => ({
+        protocolVersion: PROTOCOL_VERSION,
+        agentCapabilities: { loadSession: false },
+      }))
+      .onRequest("session/new", async () => {
+        sessionSeq++
+        return { sessionId: `edge-s${sessionSeq}` }
+      })
+      .onNotification("session/cancel", async () => {
+        if (mode === "abort-race") {
+          releaseRaceTurn?.()
+        } else if (mode === "non-32800-err") {
+          releaseErrTurn?.()
+        }
+      })
+      .onRequest("session/close", async ({ params }) => {
+        const parsed = Schema.decodeUnknownSync(Schema.Struct({ sessionId: Schema.String }))(params)
+        closedSessions.push(parsed.sessionId)
+        return {}
+      })
+      .onRequest("session/prompt", async ({ client, params }) => {
+        turnSeq++
+        const parsed = Schema.decodeUnknownSync(Schema.Struct({ sessionId: Schema.String }))(params)
+        await client.notify("session/update", {
+          sessionId: parsed.sessionId,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `chunk-${turnSeq}` } },
+        })
+        if (mode === "abort-race") {
+          await new Promise<void>((resolve) => {
+            releaseRaceTurn = resolve
+          })
+          return { stopReason: "cancelled" }
+        }
+        if (mode === "end-turn-race") {
+          return { stopReason: "end_turn" }
+        }
+        if (mode === "non-32800-err") {
+          await new Promise<void>((resolve) => {
+            releaseErrTurn = resolve
+          })
+          throw new RequestError(-32603, "Internal agent failure during cancel")
+        }
+        return { stopReason: "end_turn" }
+      })
+
+    const store = new AcpSessionStore({
+      server,
+      defaultCwd: dir,
+      onSessionRetired: (sessionId) => {
+        retiredSessions.push(sessionId)
+      },
+      connectClient: async (targetApp) => {
+        const c2a = new TransformStream<Uint8Array, Uint8Array>()
+        const a2c = new TransformStream<Uint8Array, Uint8Array>()
+        void app.connect(ndJsonStream(a2c.writable, c2a.readable))
+        return connectAppWithStream(targetApp, ndJsonStream(c2a.writable, a2c.readable))
+      },
+    })
+
+    const lm = new AcpLanguageModel({
+      providerId: server.providerId,
+      modelId: "m1",
+      store,
+    })
+
+    try {
+      const abortController = new AbortController()
+      let seenChunk1 = false
+      const raceTurn = store.runPromptTurn({
+        opencodeSessionId: "oc-race",
+        agent: "build",
+        kind: "primary",
+        modelId: "m1",
+        prompt: [{ role: "user", content: [{ type: "text", text: "race-abort" }] }],
+        signal: abortController.signal,
+        onUpdate: () => {
+          seenChunk1 = true
+        },
+      })
+      await waitUntil(() => seenChunk1)
+      abortController.abort()
+      store.handleInboxEvent({
+        type: "session.inbox.enqueued",
+        sessionID: "oc-race",
+        inboxID: "steer-after-abort",
+        itemType: "user",
+        delivery: "steer",
+      })
+      const raceResult = await raceTurn
+      expect(raceResult.stopReason).toBe("cancelled")
+      expect(raceResult.steered).toBeUndefined()
+
+      mode = "abort-race"
+      releaseRaceTurn = undefined
+      const abortController2 = new AbortController()
+      const streamRace = await lm.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "steer-then-abort" }] }],
+        headers: { "x-opencode-session-id": "oc-race-2", "x-opencode-kind": "primary" },
+        abortSignal: abortController2.signal,
+      })
+      await waitUntil(() => releaseRaceTurn !== undefined)
+      store.handleInboxEvent({
+        type: "session.inbox.enqueued",
+        sessionID: "oc-race-2",
+        inboxID: "steer-first",
+        itemType: "user",
+        delivery: "steer",
+      })
+      abortController2.abort()
+      const streamRaceParts = await readAllParts(streamRace.stream)
+      expect(streamRaceParts.find((p) => p.type === "finish")).toMatchObject({
+        type: "finish",
+        finishReason: { unified: "other", raw: "cancelled" },
+      })
+
+      mode = "end-turn-race"
+      const endTurnStream = await lm.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "natural-end" }] }],
+        headers: { "x-opencode-session-id": "oc-end", "x-opencode-kind": "primary" },
+      })
+      store.handleInboxEvent({
+        type: "session.inbox.enqueued",
+        sessionID: "oc-end",
+        inboxID: "steer-late",
+        itemType: "user",
+        delivery: "steer",
+      })
+      const endTurnParts = await readAllParts(endTurnStream.stream)
+      expect(endTurnParts.find((p) => p.type === "finish")).toMatchObject({
+        type: "finish",
+        finishReason: { unified: "stop", raw: "end_turn" },
+      })
+
+      mode = "non-32800-err"
+      const errStream = await lm.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "err-on-cancel" }] }],
+        headers: { "x-opencode-session-id": "oc-err", "x-opencode-kind": "primary" },
+      })
+      await waitUntil(() => releaseErrTurn !== undefined)
+      store.handleInboxEvent({
+        type: "session.inbox.enqueued",
+        sessionID: "oc-err",
+        inboxID: "steer-err",
+        itemType: "user",
+        delivery: "steer",
+      })
+      const errParts = await readAllParts(errStream.stream)
+      expect(errParts.find((p) => p.type === "finish")).toMatchObject({
+        type: "finish",
+        finishReason: { unified: "stop", raw: "cancelled" },
+      })
+      expect(retiredSessions).toEqual(["oc-err"])
+      await waitUntil(() => closedSessions.length === 1)
+
+      mode = "recovery"
+      const prevSessions = sessionSeq
+      const recoveryStream = await lm.doStream({
+        prompt: [
+          { role: "user", content: [{ type: "text", text: "err-on-cancel" }] },
+          { role: "assistant", content: [{ type: "text", text: "chunk-4" }] },
+          { role: "user", content: [{ type: "text", text: "recovered" }] },
+        ],
+        headers: { "x-opencode-session-id": "oc-err", "x-opencode-kind": "primary" },
+      })
+      const recoveryParts = await readAllParts(recoveryStream.stream)
+      expect(sessionSeq).toBe(prevSessions + 1)
+      expect(recoveryParts.find((p) => p.type === "finish")).toMatchObject({
+        type: "finish",
+        finishReason: { unified: "stop", raw: "end_turn" },
+      })
+    } finally {
+      releaseRaceTurn?.()
+      releaseErrTurn?.()
       await store.closeAll()
     }
   })

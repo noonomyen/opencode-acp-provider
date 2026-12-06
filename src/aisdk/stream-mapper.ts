@@ -584,7 +584,11 @@ export class StreamMapper {
     return parts
   }
 
-  finish(stopReason: string | undefined, usageOverride?: UsageSnapshot): LanguageModelV3StreamPart[] {
+  finish(
+    stopReason: string | undefined,
+    usageOverride?: UsageSnapshot,
+    finishReasonOverride?: LanguageModelV3FinishReason,
+  ): LanguageModelV3StreamPart[] {
     if (this.finished) return []
     this.finished = true
 
@@ -635,7 +639,7 @@ export class StreamMapper {
 
     parts.push({
       type: "finish",
-      finishReason: mapStopReason(stopReason),
+      finishReason: finishReasonOverride ?? mapStopReason(stopReason),
       usage: toLanguageModelUsage(resolvedUsage, this.lastContextUsed),
     })
 

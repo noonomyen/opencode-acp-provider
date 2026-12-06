@@ -269,7 +269,11 @@ export class AcpLanguageModel implements LanguageModelV3 {
             },
           })
           .then((result) => {
-            for (const part of mapper.finish(result.stopReason, result.usage)) {
+            const finishReasonOverride: LanguageModelV3FinishReason | undefined =
+              result.steered && !combinedSignal.aborted && result.stopReason === "cancelled"
+                ? { unified: "stop", raw: result.stopReason }
+                : undefined
+            for (const part of mapper.finish(result.stopReason, result.usage, finishReasonOverride)) {
               enqueueSafe(controller, part)
             }
             closeSafe(controller)

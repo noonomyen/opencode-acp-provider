@@ -810,5 +810,32 @@ describe("StreamMapper", () => {
       expect(exclPart.usage.inputTokens.noCache).toBe(6_000)
       expect(exclPart.usage.inputTokens.cacheRead).toBe(3_500)
     }
+
+    const overrideMapper = new StreamMapper({ turnPrefix: "turn-11", scopeToolCallIds: true })
+    overrideMapper.push({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_override",
+      title: "bash",
+      status: "in_progress",
+      rawInput: { command: "sleep 10" },
+    })
+    const overrideParts = overrideMapper.finish("cancelled", undefined, { unified: "stop", raw: "cancelled" })
+    expect(overrideParts).toEqual([
+      {
+        type: "tool-result",
+        toolCallId: "turn-11:call_override",
+        toolName: "bash",
+        result: { status: "cancelled" },
+        isError: true,
+      },
+      {
+        type: "finish",
+        finishReason: { unified: "stop", raw: "cancelled" },
+        usage: {
+          inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
+          outputTokens: { total: undefined, text: undefined, reasoning: undefined },
+        },
+      },
+    ])
   })
 })

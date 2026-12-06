@@ -416,7 +416,11 @@ describe("ACP protocol e2e", () => {
     })
     setTimeout(() => abortController.abort(), 15)
     const abortedParts = await readAllParts(abortedRes.stream)
-    expect(abortedParts.some((p) => p.type === "finish" && p.finishReason.raw === "cancelled")).toBe(true)
+    expect(
+      abortedParts.some(
+        (p) => p.type === "finish" && p.finishReason.unified === "other" && p.finishReason.raw === "cancelled",
+      ),
+    ).toBe(true)
     expect(cancelledSessions).toEqual(["fresh-acp-1"])
   })
 
